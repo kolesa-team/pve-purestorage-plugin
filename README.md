@@ -26,6 +26,8 @@ pvesm add purestorage <storage_id> \
    --content images
 ```
 
+> **_DEPRECATED:_** the API token in `/etc/pve/storage.cfg`. The plugin keeps the token in `/etc/pve/priv/purestorage/<storage_id>.pw` and writes a copy to `storage.cfg` only so that nodes with an older plugin version in the same cluster keep working; a future version stops writing the copy. Add a storage, change its token and remove it only on a node that runs this version: an older version changes only the copy, and this version keeps reading the token file. See [API token in storage.cfg (deprecated)](docs/configuration.md#api-token-in-storagecfg-deprecated).
+
 ## Documentation
 
 - [Prerequisites and installation](docs/install.md): multipath and iSCSI setup, Debian package and source installation, upgrade

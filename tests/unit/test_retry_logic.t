@@ -212,8 +212,9 @@ sub rejected_cache {
     method => 'DELETE',
     ignore => [ 'Volume has been destroyed.', 'Connection does not exist.' ]
   };
+  local $PVE::Storage::Custom::PureStoragePlugin::SECRET_DIR = tempdir( CLEANUP => 1 );
   my $api = $plugin->can( 'purestorage_api_call' ) // BAIL_OUT( "$plugin has no purestorage_api_call" );
-  ok( eval { $api->( $scfg, $action, 1, undef ); 1 }, 'the call returns after a re-login and "Connection does not exist."' )
+  ok( eval { $api->( $scfg, $action, 1, 'pure1' ); 1 }, 'the call returns after a re-login and "Connection does not exist."' )
     or diag( $@ );
   is( $scfg->{ _auth_token0 }, 'session-new', 'the new session is stored on the storage config' );
 }
