@@ -26,6 +26,7 @@ perl tests/unit/test_token_cache.t
 | `test_clone_imported.t` | a clone of an imported protection-group snapshot restores from the exact array name, a native snapshot by its Proxmox name |
 | `test_command_validation.t` | external command lookup: an unknown command dies, a missing command dies with its path, `check_commands` agrees with the lookup |
 | `test_device_paths.t` | paths of a volume found by WWID, one list of paths for resize and unmap even when the by-id link points at a single path, sysfs read under one root |
+| `test_isolate_properties.t` | with storage API 17 the plugin isolates its properties and declares its own `vgname` with the format of the LVM plugin; before API 17 it does neither, since its own `vgname` would clash with the LVM plugin |
 | `test_multipath_remove.t` | `multipathd remove map` is retried quietly until the map is released, a map that stays held is an error |
 | `test_multipath_resize.t` | `multipathd resize map` is retried until the map accepts it, a map that never does is an error |
 | `test_pgroup_names.t` | snapshot name sanitizing (also for groups in a pod), names of colliding and long groups (at most 40 characters), parent and description parsing, skipping PVE-created snapshots |

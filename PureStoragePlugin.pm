@@ -143,7 +143,7 @@ sub api {
 # PVE 9:   APIVER 16 / optional volume name and format helper methods (the plugin uses the inherited ones)
 #          (snapshot-as-volume-chain N/A for this plugin; snap resize rejected)
 # PVE 9.3: APIVER 17 / vm-vol, vm-state, ct-vol volume types (parse_volname keeps returning images, which
-#          is accepted for them); web UI metadata in plugindata
+#          is accepted for them); web UI metadata in plugindata; isolate-properties from APIVER 17 on
 
   my $tested_apiver = 17;
 
@@ -170,12 +170,22 @@ sub type {
   return "purestorage";
 }
 
+# API 17 lets the properties of the plugin belong to it alone, so that a property of the same name that an in-tree
+# plugin gets later cannot keep the plugin from loading. Older versions do not know the flag.
+sub isolates_properties {
+  my $apiver = PVE::Storage->can( 'APIVER' ) or return 0;
+  return $apiver->() >= 17;
+}
+
 sub plugindata {
   return {
     content => [ { images => 1, rootdir => 1, none => 1 }, { images => 1, rootdir => 1 } ],
 
     # Only raw is supported.
     format => [ { raw => 1 }, 'raw' ],
+
+    # From storage API 17 on, PVE lets the plugin use only its own properties and the common ones.
+    ( isolates_properties() ? ( 'isolate-properties' => 1 ) : () ),
 
     # The web UI of PVE 9.3 builds the dialog of the storage from these; older versions ignore them.
     meta => { 'display-name' => 'Pure Storage FlashArray' },
@@ -187,7 +197,7 @@ sub plugindata {
 }
 
 sub properties {
-  return {
+  my $properties = {
     hgsuffix => {
       title       => 'Host group suffix (optional)',
       description => "Host group suffix.",
@@ -254,6 +264,17 @@ sub properties {
       default     => 60
     },
   };
+
+  # Isolated, the plugin can no longer use the vgname of the LVM plugin; before API 17 declaring it would clash with LVM.
+  $properties->{ vgname } = {
+    title       => 'Volume group (optional)',
+    description => 'Pure Storage volume group that holds the volumes of the storage.',
+    type        => 'string',
+    format      => 'pve-storage-vgname',
+    }
+    if isolates_properties();
+
+  return $properties;
 }
 
 sub options {
