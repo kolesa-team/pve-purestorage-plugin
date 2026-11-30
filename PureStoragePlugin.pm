@@ -143,7 +143,7 @@ sub api {
 # PVE 9:   APIVER 16 / optional volume name and format helper methods (the plugin uses the inherited ones)
 #          (snapshot-as-volume-chain N/A for this plugin; snap resize rejected)
 # PVE 9.3: APIVER 17 / vm-vol, vm-state, ct-vol volume types (parse_volname keeps returning images, which
-#          is accepted for them)
+#          is accepted for them); web UI metadata in plugindata
 
   my $tested_apiver = 17;
 
@@ -173,49 +173,67 @@ sub type {
 sub plugindata {
   return {
     content => [ { images => 1, rootdir => 1, none => 1 }, { images => 1, rootdir => 1 } ],
-    format  => [ { raw    => 1 },                          "raw" ],
+
+    # Only raw is supported.
+    format => [ { raw => 1 }, 'raw' ],
+
+    # The web UI of PVE 9.3 builds the dialog of the storage from these; older versions ignore them.
+    meta => { 'display-name' => 'Pure Storage FlashArray' },
+
+    # The shared schema would offer qcow2, subvol and vmdk for the format.
+    'hidden-properties'   => { format => 1 },
+    'advanced-properties' => { map { $_ => 1 } qw( hgsuffix vnprefix check_ssl token_ttl debug pgroup_sync_interval ) },
   };
 }
 
 sub properties {
   return {
     hgsuffix => {
-      description => "Host group suffx.",
+      title       => 'Host group suffix (optional)',
+      description => "Host group suffix.",
       type        => 'string',
       default     => $default_hgsuffix
     },
     address => {
+      title       => 'Management address',
       description => "PureStorage Management IP address or DNS name.",
       type        => 'string'
     },
     token => {
+      title       => 'API token',
       description => "Storage API token.",
       type        => 'string'
     },
     podname => {
+      title       => 'Pod (optional)',
       description => "PureStorage pod name",
       type        => 'string'
     },
     vnprefix => {
+      title       => 'Volume name prefix (optional)',
       description => "Prefix to add to volume name before sending it to PureStorage array",
       type        => 'string'
     },
     check_ssl => {
+      title       => 'Verify TLS certificate (optional)',
       description => "Verify the server's TLS certificate",
       type        => 'boolean',
       default     => 'no'
     },
     protocol => {
+      title       => 'Protocol (optional)',
       description => "Set storage protocol ( iscsi | fc | nvme )",
       type        => 'string',
       default     => $default_protocol
     },
     token_ttl => {
+      title       => 'Session TTL in seconds (optional)',
       description => "Session token time-to-live in seconds.",
       type        => 'integer',
       default     => 3600                                        # Max 10h
     },
     debug => {
+      title       => 'Debug level (optional)',
       description => "Enable debug logging (0=off, 1=basic, 2=verbose, 3=trace).",
       type        => 'integer',
       minimum     => 0,
@@ -223,11 +241,13 @@ sub properties {
       default     => 0
     },
     pgroup_sync => {
+      title       => 'Protection-group snapshot sync (optional)',
       description => "Import Pure protection-group snapshots into QEMU VM snapshot trees (background; default off).",
       type        => 'boolean',
       default     => 'no'
     },
     pgroup_sync_interval => {
+      title       => 'Sync interval in seconds (optional)',
       description => "Minimum seconds between protection-group snapshot sync runs (minimum 30).",
       type        => 'integer',
       minimum     => 30,

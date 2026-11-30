@@ -37,7 +37,7 @@ perl tests/unit/test_token_cache.t
 | `test_snapshot_delete.t` | a snapshot is destroyed and then erased, the erase has no `replication_snapshot` parameter (the array then erases only replication snapshots) |
 | `test_stale_lun.t` | a stale device on a reused LUN is found by its live WWID and rescanned, the LUN of a mapped volume, the wait that may end without the path |
 | `test_status_backoff.t` | after a failed status the storage is inactive without a call to the array for 30 seconds, the marker goes after an answer |
-| `test_storage_options.t` | the address is required when a storage is added and can be changed later (not fixed) |
+| `test_storage_options.t` | the address is required when a storage is added and can be changed later (not fixed); the metadata of the web UI: a readable name of the storage type, the format hidden (only raw), rarely changed options under Advanced, "(optional)" in the label of every optional field |
 | `test_token_cache.t` | token cache write, read, validity window, expiry cleanup, corrupt and missing files, file mode 0600 |
 | `test_unmap_volume.t` | order of the removal (map, offline, array disconnect, delete), the paths are deleted although the array disconnect fails, paths that survive the delete are an error |
 | `test_user_agent.t` | the `User-Agent` of requests to the array is `pure/ProxmoxVEPlugin/<version>`, an unstamped copy sends `pure/ProxmoxVEPlugin/`, `scripts/stamp_version.sh` stamps a release version and refuses anything else |

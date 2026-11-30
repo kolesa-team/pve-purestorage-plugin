@@ -3,7 +3,7 @@
 > [!TIP]
 > If you are using a cluster setup - this step needs to be executed only on one node of the cluster - corosync will do the rest for you.
 
-After installing the plugin, you need to configure Proxmox VE to use it. Since Proxmox VE does not currently support adding custom storage plugins via the GUI, you will need to open shell and use `pvesm` command to add it:
+After installing the plugin, you need to configure Proxmox VE to use it. Proxmox VE 9.3 and newer list the storage type in the Add menu of Datacenter → Storage, with a dialog built from the plugin schema. Older versions have no dialog for custom storage plugins: open a shell and add the storage with `pvesm`, which works on every version:
 
 ```bash
 pvesm add purestorage <storage_id> \
