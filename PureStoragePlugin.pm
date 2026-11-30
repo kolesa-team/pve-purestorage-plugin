@@ -238,8 +238,9 @@ sub properties {
 
 sub options {
   return {
-    address => { fixed => 1 },
-    token   => { fixed => 1 },
+    address => {},    # required, not fixed: a new name of the array or a second array (Active Cluster) changes it
+
+    token => { fixed => 1 },
 
     hgsuffix             => { optional => 1 },
     vgname               => { optional => 1 },
