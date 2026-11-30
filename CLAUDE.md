@@ -5,7 +5,7 @@ Perl storage plugin (`PureStoragePlugin.pm`) for Proxmox VE and Pure Storage.
 ## Rules
 
 - Run `prove tests/unit/` before every commit. Unit tests load the real plugin: call its functions, never copy them into a test. A plugin change ships with a unit test that failed first.
-- The plugin must work on PVE 8 and PVE 9 (storage API versions 11 to 16). Check every change on a node of each version. Use only Perl syntax and PVE functions that exist in both.
+- The plugin must work on PVE 8 and PVE 9 (storage API versions 11 to 17). Check every change on a node of each version. Use only Perl syntax and PVE functions that exist in both.
 - E2E tests run only on request, never in CI by default, one test after another. Deploy the plugin to a node only after an explicit request, one node at a time, never while a run is active.
 - Stand access lives in `.env` (git-ignored, may hold secrets): read only the keys. Never print `/etc/pve/storage.cfg` raw. Changing `storage.cfg` needs an explicit request.
 - Documents and comments stay impersonal: nothing specific to a particular stand or person. Where an exact value is needed, put it in `CLAUDE.local.md` (not committed) or `.env`.

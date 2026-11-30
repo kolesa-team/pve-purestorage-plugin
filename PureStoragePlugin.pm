@@ -142,8 +142,10 @@ sub api {
 # PVE 9:   APIVER 15 / volume_resize($snapname); volume_snapshot_info virtual-size
 # PVE 9:   APIVER 16 / optional volume name and format helper methods (the plugin uses the inherited ones)
 #          (snapshot-as-volume-chain N/A for this plugin; snap resize rejected)
+# PVE 9.3: APIVER 17 / vm-vol, vm-state, ct-vol volume types (parse_volname keeps returning images, which
+#          is accepted for them)
 
-  my $tested_apiver = 16;
+  my $tested_apiver = 17;
 
   # Use () so this compiles under strict even when PVE::Storage is not loaded yet
   # (e.g. perl -c). At runtime PVE loads Storage before calling api().
