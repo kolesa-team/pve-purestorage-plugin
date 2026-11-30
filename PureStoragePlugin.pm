@@ -856,8 +856,8 @@ sub cleanup_partitions_on_device {
 # Race condition mitigation strategy:
 # 1. Jitter in is_token_valid() spreads refresh timing across nodes (±2.5%)
 # 2. Read-check-write pattern in save_token_to_cache() prevents overwriting newer tokens
-# 3. On 401 error, re-check file cache before requesting new token (another node may have refreshed)
-# 4. HTTP retry on 401 with max_retries=1 prevents infinite loops
+# 3. On a rejected session, re-check the file cache before requesting a new token (another node may have refreshed)
+# 4. That retry runs once. A rejected token is removed even when its TTL remains, so the retry cannot load it again
 # 5. pmxcfs replication is eventually consistent (typically <1s)
 #
 # Scenario: Two nodes refresh simultaneously
@@ -880,7 +880,7 @@ sub cleanup_partitions_on_device {
 #    - No service disruption
 #
 # 2. Worst case: Cache file deleted/corrupted during race
-#    - Node gets 401, cache re-read fails
+#    - Node gets a rejected session, cache re-read fails
 #    - Node requests new token (1 extra API call)
 #    - Result: At most 1 extra API call, system remains operational
 
@@ -1090,6 +1090,30 @@ sub cleanup_token_cache {
   eval { cleanup_expired_cache( $config->{ cache_path }, $config->{ ttl } || 3600 ); };
 }
 
+# The array has rejected this session. TTL cleanup is not enough: a controller failover
+# invalidates a token that is still inside its TTL, and loading that file again skips the login.
+# A newer token from another node is left in place.
+sub discard_rejected_session {
+  my ( $config, $rejected ) = @_;
+
+  $config->{ session_invalidated } = 1;
+  $rejected //= '';
+
+  my $path = $config->{ cache_path };
+  if ( $path && -f $path ) {
+    my $cached = read_token_cache( $path );
+    if ( !$cached || ( $cached->{ auth_token } // '' ) eq $rejected ) {
+      $logger->( P_DEBUG, "Removing rejected session from token cache", undef );
+      unlink $path or $logger->( P_WARN, "Failed to delete token cache $path: $!", undef );
+    }
+  }
+
+  if ( ( $config->{ auth_token } // '' ) eq $rejected ) {
+    delete $config->{ auth_token };
+    delete $config->{ request_id };
+  }
+}
+
 sub is_ignorable_error {
   my ( $action, $content ) = @_;
 
@@ -1193,10 +1217,16 @@ sub purestorage_api_call {
 
     ( $error, $content ) = purestorage_http_request( $config, $path, $method, $login, $body );
 
-    # Handle token update
-    if ( $error == ERROR_TOKEN_UPDATED ) {
+    # A re-login inside a volume call does not return ERROR_TOKEN_UPDATED to this caller.
+    # Copy the new session onto $scfg or the next call in this daemon sends the rejected one.
+    if ( $error == ERROR_TOKEN_UPDATED
+      || ( defined $config->{ auth_token } && $config->{ auth_token } ne ( $auth_token // '' ) ) )
+    {
       $scfg->{ '_auth_token' . $i } = $config->{ auth_token };
       $scfg->{ '_request_id' . $i } = $config->{ request_id };
+    } elsif ( $config->{ session_invalidated } ) {
+      delete $scfg->{ '_auth_token' . $i };
+      delete $scfg->{ '_request_id' . $i };
     }
 
     # Handle ignorable API errors
@@ -1259,6 +1289,26 @@ sub purestorage_api_call {
   return $content;
 }
 
+# HTTP 401 is an expired session. A controller failover also returns the same
+# "Invalid session." body on another status, and the TTL of the cached token has not elapsed.
+sub session_rejected_by_array {
+  my ( $response ) = @_;
+
+  return 1 if $response->code == 401;
+
+  my $content_type = $response->header( 'Content-Type' ) // '';
+  return 0 unless $content_type =~ m{application/json}i;
+
+  my $decoded = eval { decode_json( $response->decoded_content // '' ) };
+  return 0 if $@ || ref( $decoded ) ne 'HASH' || ref( $decoded->{ errors } ) ne 'ARRAY';
+
+  foreach my $err ( @{ $decoded->{ errors } } ) {
+    next unless ref( $err ) eq 'HASH';
+    return 1 if ( $err->{ message } // '' ) eq 'Invalid session.';
+  }
+  return 0;
+}
+
 sub purestorage_http_request {
   my ( $config, $path, $method, $login, $body ) = @_;
 
@@ -1315,12 +1365,12 @@ sub purestorage_http_request {
     my $request = HTTP::Request->new( $method, $config->{ url } . '/api/' . $PSFA_API . '/' . $path, $headers, length( $body ) ? encode_json( $body ) : undef );
     $response = $config->{ ua }->request( $request );
 
-    # Handle 401 Unauthorized (token expired)
+    # A cached session the array will not accept. 401, or "Invalid session." on another status.
     $error = $response->is_success ? ERROR_SUCCESS : ERROR_API_ERROR;
-    if ( $error && $token_state == TOKEN_STATE_CACHED && $response->code == 401 ) {
+    if ( $error && $token_state == TOKEN_STATE_CACHED && session_rejected_by_array( $response ) ) {
       $retry_count++;
       if ( $retry_count <= $max_retries ) {
-        $logger->( P_DEBUG, "Session token expired (401), retry $retry_count/$max_retries", undef );
+        $logger->( P_DEBUG, "Session rejected by the array, retry $retry_count/$max_retries", undef );
 
         # Save current token to detect if cache has newer version
         my $old_token = $config->{ auth_token };
@@ -1332,12 +1382,13 @@ sub purestorage_http_request {
           next;
         }
 
-        # No fresh token in cache, request new one
-        cleanup_token_cache( $config );
+        # The file still holds the rejected token. TTL cleanup would leave it, and the next loop would skip login.
+        discard_rejected_session( $config, $old_token );
         $token_state = TOKEN_STATE_NEEDED;
         next;
       } else {
         $logger->( P_DEBUG, "Max retries ($max_retries) reached, giving up", undef );
+        discard_rejected_session( $config, $config->{ auth_token } );
         last;
       }
     }
