@@ -88,17 +88,21 @@ sub rejected_cache {
   is( $config->{ auth_token },            'session-new', 'the config holds the new session token' );
 }
 
-# --- 401 again after the retry: give up, never loop ---
+# --- 401 again after the retry: give up, never loop, and drop the rejected session ---
 {
-  my $ua = ScriptedUA->new(
+  my $path = rejected_cache( 'session-old' );
+  my $ua   = ScriptedUA->new(
     json_response( 401, { errors => [ { message => 'expired' } ] } ),
     json_response( 200, {}, 'x-auth-token' => 'session-new' ),
     json_response( 401, { errors => [ { message => 'still expired' } ] } ),
   );
-  my ( $error, $content ) = $request->( config( $ua ), 'volumes', 'GET', 0 );
+  my $config = config( $ua, cache_path => $path );
+  my ( $error, $content ) = $request->( $config, 'volumes', 'GET', 0 );
   is( $error,                             $API_ERROR,      'a second 401 is returned as an API error' );
   is( scalar $ua->seen,                   3,               'exactly one retry: three requests in total' );
   is( $content->{ errors }[0]{ message }, 'still expired', 'the last error body is returned' );
+  ok( !-f $path,                        'the cache file is gone when the retry is rejected too' );
+  ok( !defined $config->{ auth_token }, 'the rejected session is cleared from the config' );
 }
 
 # --- other errors are not retried ---
@@ -177,6 +181,41 @@ sub rejected_cache {
   $ua = ScriptedUA->new( json_response( 200, { items => [], continuation_token => 'from-body' }, 'x-next-token' => 'abc123' ) );
   ( undef, $content ) = $request->( config( $ua ), 'volumes', 'GET', 0 );
   is( $content->{ continuation_token }, 'from-body', 'a continuation_token in the body wins over the header' );
+}
+
+# --- an ignorable connection error after a re-login is still success ---
+# purestorage_api_call builds its own user agent, so the script is on LWP::UserAgent::request.
+{
+  no strict 'refs';
+  no warnings qw( redefine once );
+  my @responses = (
+    json_response( 401, { errors => [ { message => 'Invalid session.' } ] } ),
+    json_response( 200, {}, 'x-auth-token' => 'session-new', 'x-request-id' => 'req-new' ),
+    json_response( 400, { errors => [ { message => 'Connection does not exist.' } ] } ),
+  );
+  local *LWP::UserAgent::request = sub {
+    my ( $self, $req ) = @_;
+    my $response = shift @responses // die "no scripted response left for " . $req->method . ' ' . $req->uri . "\n";
+    $response->request( $req );
+    return $response;
+  };
+
+  my $scfg = {
+    address      => 'https://array.test',
+    token        => 'api-token-1',
+    check_ssl    => 1,
+    _auth_token0 => 'session-old'
+  };
+  my $action = {
+    name   => 'delete volume connection',
+    type   => 'connections',
+    method => 'DELETE',
+    ignore => [ 'Volume has been destroyed.', 'Connection does not exist.' ]
+  };
+  my $api = $plugin->can( 'purestorage_api_call' ) // BAIL_OUT( "$plugin has no purestorage_api_call" );
+  ok( eval { $api->( $scfg, $action, 1, undef ); 1 }, 'the call returns after a re-login and "Connection does not exist."' )
+    or diag( $@ );
+  is( $scfg->{ _auth_token0 }, 'session-new', 'the new session is stored on the storage config' );
 }
 
 done_testing;

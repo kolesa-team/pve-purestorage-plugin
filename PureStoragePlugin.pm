@@ -1229,8 +1229,9 @@ sub purestorage_api_call {
       delete $scfg->{ '_request_id' . $i };
     }
 
-    # Handle ignorable API errors
-    elsif ( $error == ERROR_API_ERROR && is_ignorable_error( $action, $content ) ) {
+    # Handle ignorable API errors. Separate from the session branch above:
+    # a call that logged in on the way matches that branch too.
+    if ( $error == ERROR_API_ERROR && is_ignorable_error( $action, $content ) ) {
       $error = ERROR_SUCCESS;
     }
 
