@@ -3,7 +3,7 @@
 > [!TIP]
 > If you are using a cluster setup - this step needs to be executed only on one node of the cluster - corosync will do the rest for you.
 
-After installing the plugin, you need to configure Proxmox VE to use it. Proxmox VE 9.3 and newer list the storage type in the Add menu of Datacenter → Storage, with a dialog built from the plugin schema. Older versions have no dialog for custom storage plugins: open a shell and add the storage with `pvesm`, which works on every version:
+After installing the plugin, add the storage: in the web UI of Proxmox VE 9.3 and newer (Datacenter → Storage → Add), or on any version with `pvesm`:
 
 ```bash
 pvesm add purestorage <storage_id> \
@@ -15,9 +15,9 @@ pvesm add purestorage <storage_id> \
    --content images
 ```
 
-The plugin keeps the token in `/etc/pve/priv/purestorage/<storage_id>.pw`, which only root can read, and writes a copy to `/etc/pve/storage.cfg` for older plugin versions; that copy is deprecated, see [API token in storage.cfg (deprecated)](#api-token-in-storagecfg-deprecated). Change the token with `pvesm set <storage_id> --token <purestorage_api_token>`.
+The token is kept in `/etc/pve/priv/purestorage/<storage_id>.pw` (root only), with a [deprecated copy](#api-token-in-storagecfg-deprecated) in `storage.cfg`. Change it with `pvesm set <storage_id> --token <purestorage_api_token>`.
 
-The entry that `pvesm add` creates looks like this. A storage written by hand into `/etc/pve/storage.cfg` gets no token file: the plugin reads its token from `storage.cfg` and logs that this is deprecated.
+The entry that `pvesm add` creates:
 
 ```text
 purestorage: <storage_id>
@@ -35,8 +35,8 @@ purestorage: <storage_id>
 | --------- | ----------- |
 | storage_id | The storage identifier (name under which it will appear in the Storage list) |
 | nodes | (`optional`) A comma-separated list of Proxmox node names. Use this parameter to limit the plugin to specific nodes in your cluster. If omitted, the storage is available to all nodes. |
-| address | The URL or IP address of the Pure Storage API endpoint. Ensure that the Proxmox VE nodes can reach this address over the network. For high availability or Active Cluster configuration (experimental), you can specify multiple arrays separated by commas (e.g., `https://array1.example.com,https://array2.example.com`). When multiple arrays are specified, the plugin automatically connects volumes to hosts on all arrays. Change it with `pvesm set <storage_id> --address ...` or in the web UI only for a new name or address of the same array, or to add the second array of an Active Cluster: volumes of the storage that the new address does not have stop working. Give the token of each array in the same command (`--token token1,token2`): the plugin refuses an address list and a token list of different lengths, and an empty entry in either. |
-| token | The API token used for authentication with the Pure Storage array. This token must have sufficient permissions to create and manage volumes. For multiple arrays, specify tokens separated by commas in the same order as addresses. Each token must have permissions for its corresponding array. Required, it cannot be deleted. Kept in `/etc/pve/priv/purestorage/<storage_id>.pw`, with a deprecated copy in `storage.cfg`, see [API token in storage.cfg (deprecated)](#api-token-in-storagecfg-deprecated). |
+| address | The URL or IP address of the Pure Storage API endpoint. Ensure that the Proxmox VE nodes can reach this address over the network. For high availability or Active Cluster configuration (experimental), you can specify multiple arrays separated by commas (e.g., `https://array1.example.com,https://array2.example.com`). When multiple arrays are specified, the plugin automatically connects volumes to hosts on all arrays. Change it only for a new name of the same array or to add the second array of an Active Cluster: volumes the new address does not have stop working. Addresses and tokens must be lists of the same length without empty entries. |
+| token | The API token used for authentication with the Pure Storage array. This token must have sufficient permissions to create and manage volumes. For multiple arrays, specify tokens separated by commas in the same order as addresses. Each token must have permissions for its corresponding array. Required, cannot be deleted; kept in `/etc/pve/priv/purestorage/<storage_id>.pw` with a [deprecated copy](#api-token-in-storagecfg-deprecated) in `storage.cfg`. |
 | vgname | (`optional`, conflicts with `podname`) The volume group name where virtual disks will be stored. This should match the configuration on your Pure Storage array. |
 | podname | (`optional`, conflicts with `vgname`) The pod name where virtual disks will be stored. This should match the configuration on your Pure Storage array. |
 | vnprefix | (`optional`) The prefix to prepend to name of virtual disks. |
@@ -63,17 +63,11 @@ pvesm add purestorage pure-cluster \
 
 ## API token in storage.cfg (deprecated)
 
-Older plugin versions read the token only from `/etc/pve/storage.cfg`: a node with such a version cannot load a section without a token, and then its `pvesm status` fails with `storage '<storage_id>' does not exist` and every change of the storage configuration on it fails with `unknown section type ''`. This version writes the token to both `/etc/pve/priv/purestorage/<storage_id>.pw` and `storage.cfg` when a storage is added and when its token is set, so nodes with either version work with every storage of the cluster. The copy in `storage.cfg` is deprecated: a future version stops writing it.
+Older plugin versions read the token only from `storage.cfg` and cannot load a section without it: `pvesm status` fails with `storage '<storage_id>' does not exist`, writes of the storage configuration with `unknown section type ''`. So this version writes the token to both places; a future version stops writing the copy.
 
-A storage added by an older version has no token file: the plugin reads the token from `storage.cfg` and logs once per storage and process that this is deprecated. Set the token again to create the file; the copy in `storage.cfg` stays, so older nodes keep working:
-
-```bash
-pvesm set <storage_id> --token <purestorage_api_token>
-```
-
-In a cluster with older versions, add a storage, change its token and remove it only on a node that runs this version. This version reads the token file first. An older version cannot change the token with `pvesm set` (it is fixed there), but a token changed by editing `storage.cfg` by hand reaches only the copy, and nodes with this version keep logging in with the old token from the file (HTTP 401 once it is no longer valid). An older version also leaves the token file behind when it removes a storage, and that file then shadows the token of a storage added again under the same id.
-
-While the copy exists, the token can be read wherever `storage.cfg` can: by the `www-data` group, through the storage API (`pvesh get /storage/<storage_id>`) and in the output of `pvereport`, whose redaction does not hide it.
+- A storage without a token file (added by an older version or by hand) uses the copy and logs a deprecation warning. `pvesm set <storage_id> --token <purestorage_api_token>` creates the file.
+- In a mixed cluster, add a storage, change its token and remove it only on a node with this version: a hand edit of `storage.cfg` changes only the copy, and an older version leaves the token file behind, which a storage re-added under the same id then uses.
+- While the copy exists, the token is readable by the `www-data` group, through `pvesh get /storage/<storage_id>` and in `pvereport`.
 
 ## Linux containers (LXC)
 

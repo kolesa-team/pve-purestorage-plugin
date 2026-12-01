@@ -4,7 +4,7 @@
 
 Before installing and using this plugin, ensure that your Proxmox VE environment meets the following prerequisites.
 
-The plugin needs Proxmox VE 8.4 or newer (`libpve-storage-perl` 8.3.5 or newer): older versions do not hand the API token, a sensitive property, to the plugin.
+Requires Proxmox VE 8.4 or newer (`libpve-storage-perl` 8.3.5 or newer).
 
 ### Multipath Configuration
 
