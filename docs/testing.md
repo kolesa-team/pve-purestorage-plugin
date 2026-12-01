@@ -33,7 +33,7 @@ perl tests/unit/test_token_cache.t
 | `test_sync_children.t` | the finished runs of the sync are reaped, a run that still works and a child of another part of the daemon are left alone |
 | `test_sync_files.t` | the state of the sync (time of the last run, lock) is kept in one directory of the node, created with mode 0700 |
 | `test_sync_array_snapshots.t` | the whole sync of one storage against a scripted array: import, a second cycle, removal of a vanished snapshot, an incomplete answer, a VM of another node, one read of each config |
-| `test_retry_logic.t` | `purestorage_http_request` against a scripted user agent: re-login and one retry on HTTP 401, no retry on other errors, network error on a non-JSON answer, `x-next-token` pagination |
+| `test_retry_logic.t` | `purestorage_http_request` against a scripted user agent: re-login and one retry on HTTP 401 and on `Invalid session.`, including a cache file still inside its TTL, that file and the session are dropped when the retry is rejected too, no retry on other errors, network error on a non-JSON answer, `x-next-token` pagination. `purestorage_api_call` returns after a re-login followed by an ignorable connection error and keeps the new session on the storage config |
 | `test_snapshot_delete.t` | a snapshot is destroyed and then erased, the erase has no `replication_snapshot` parameter (the array then erases only replication snapshots) |
 | `test_stale_lun.t` | a stale device on a reused LUN is found by its live WWID and rescanned, the LUN of a mapped volume, the wait that may end without the path |
 | `test_status_backoff.t` | after a failed status the storage is inactive without a call to the array for 30 seconds, the marker goes after an answer |
