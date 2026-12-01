@@ -48,7 +48,12 @@ my $corrupt = "$dir/corrupt.json";
 open( my $fh, '>', $corrupt ) or die $!;
 print { $fh } '{ invalid json }';
 close $fh;
-is( $fn{ read_token_cache }->( $corrupt ), undef, 'corrupt cache returns undef' );
+my @warnings;
+{
+  local $SIG{ __WARN__ } = sub { push @warnings, @_ };
+  is( $fn{ read_token_cache }->( $corrupt ), undef, 'corrupt cache returns undef' );
+}
+like( "@warnings", qr/Failed to read token cache/, 'a corrupt cache is reported' );
 ok( !-e $corrupt,                                                                  'corrupt cache file is deleted' );
 ok( !eval { $fn{ write_token_cache }->( "$dir/missing-dir/x.json", token() ); 1 }, 'writing into a missing directory dies' );
 

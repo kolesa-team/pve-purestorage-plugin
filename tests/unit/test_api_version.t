@@ -13,7 +13,7 @@ my $plugin = PluginLoader::load();
 # newest tested one while the host still accepts it (APIVER - APIAGE), the oldest supported one otherwise.
 sub reported {
   my ( $apiver, $apiage ) = @_;
-  no warnings 'redefine';
+  no warnings qw( redefine once );
   local *PVE::Storage::APIVER = sub { $apiver };
   local *PVE::Storage::APIAGE = sub { $apiage };
   return $plugin->api();
