@@ -4,6 +4,8 @@
 
 Before installing and using this plugin, ensure that your Proxmox VE environment meets the following prerequisites.
 
+Requires Proxmox VE 8.4 or newer (`libpve-storage-perl` 8.3.5 or newer).
+
 ### Multipath Configuration
 
 To ensure correct operation with Pure Storage, you need to configure your multipath settings appropriately. Specifically, you need to set find_multipaths to no in your multipath.conf file. This setting disables the automatic detection of multipath devices, which is necessary for Pure Storage devices to be correctly recognized.

@@ -12,7 +12,7 @@ Package: libpve-storage-purestorage-perl
 Architecture: all
 Depends: ${perl:Depends}, ${misc:Depends},
  libpve-common-perl,
- libpve-storage-perl (>= 8.2.1),
+ libpve-storage-perl (>= 8.3.5),
  multipath-tools,
  kpartx,
  dmsetup,
@@ -28,4 +28,4 @@ Description: Pure Storage integration library for Proxmox VE
  It allows administrators to configure and manage Pure FlashArray Storage devices
  directly within the Proxmox VE environment.
  .
- Supports Proxmox VE 8.2+ and Proxmox VE 9+.
+ Supports Proxmox VE 8.4+ and Proxmox VE 9+.

@@ -22,7 +22,9 @@ When `map_volume` fails, `activate_volume` disconnects and unmaps the volume onl
 
 ## Authentication and token cache
 
-The plugin logs in to each array with the API token and keeps the session token in `/etc/pve/priv/purestorage/<storage_id>_array<n>.json` (mode 0700 directory, replicated across the cluster by `pmxcfs`). A cached token is reused while its age is below 80% of `token_ttl` with a random ±2.5% jitter, so cluster nodes do not refresh at the same moment. A request that the array rejects as an invalid session (HTTP 401, or a JSON body whose message is `Invalid session.`) is retried once. The plugin re-reads the cache file, because another node may have refreshed the token. When the file still holds the rejected token, that file is removed even though its TTL has not elapsed, and the plugin logs in again.
+- **API token:** kept in `/etc/pve/priv/purestorage/<storage_id>.pw` by `on_add_hook` and `on_update_hook`, with a deprecated copy in `storage.cfg` for older plugin versions. The hooks refuse invalid input and deleting the token; `on_delete_hook` removes the file and the session caches. Without a readable file the plugin uses the copy.
+- **Session:** cached per array in `/etc/pve/priv/purestorage/<storage_id>_array<n>.json`, reused up to 80% of `token_ttl` (±2.5% jitter between nodes) and only for the address and token it was made with.
+- **Rejected session** (HTTP 401 or `Invalid session.`): retried once. The plugin re-reads the cache, since another node may have refreshed it; if the cache still holds the rejected token, the plugin deletes it and logs in.
 
 ## Capacity reporting
 

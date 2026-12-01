@@ -15,6 +15,7 @@ use PVE::INotify    ();
 use PVE::SafeSyslog qw(syslog);
 use Sys::Syslog     qw(:macros);
 
+use Digest::SHA    qw( sha256_hex );
 use JSON::XS       qw( decode_json encode_json );
 use LWP::UserAgent ();
 use HTTP::Headers  ();
@@ -56,6 +57,10 @@ our $STATUS_MARKER_DIR    = '/run/pve-purestorage'
   ;    # the state of the plugin on this node (a failed status, the protection-group sync); a package variable so that unit tests can point it elsewhere
 our $STATUS_BACKOFF  = 30;    # seconds a storage stays inactive after a failed status
 our $STALE_PATH_WAIT = 3;     # seconds a new volume gets to appear before stale devices are looked for
+
+# The API tokens and the session caches of the storages: root-only and shared by the cluster; a package variable
+# so that unit tests can point it elsewhere.
+our $SECRET_DIR = '/etc/pve/priv/purestorage';
 
 our $PLUGIN_NAME    = 'ProxmoxVEPlugin';    # the client name in the User-Agent of FlashArray requests
 our $PLUGIN_VERSION = '';                   # stamped with the tag version by the release build (scripts/stamp_version.sh); empty otherwise
@@ -142,8 +147,10 @@ sub api {
 # PVE 9:   APIVER 15 / volume_resize($snapname); volume_snapshot_info virtual-size
 # PVE 9:   APIVER 16 / optional volume name and format helper methods (the plugin uses the inherited ones)
 #          (snapshot-as-volume-chain N/A for this plugin; snap resize rejected)
+# PVE 9.3: APIVER 17 / vm-vol, vm-state, ct-vol volume types (parse_volname keeps returning images, which
+#          is accepted for them); web UI metadata in plugindata; isolate-properties from APIVER 17 on
 
-  my $tested_apiver = 16;
+  my $tested_apiver = 17;
 
   # Use () so this compiles under strict even when PVE::Storage is not loaded yet
   # (e.g. perl -c). At runtime PVE loads Storage before calling api().
@@ -168,52 +175,82 @@ sub type {
   return "purestorage";
 }
 
+# API 17 lets the properties of the plugin belong to it alone, so that a property of the same name that an in-tree
+# plugin gets later cannot keep the plugin from loading. Older versions do not know the flag.
+sub isolates_properties {
+  my $apiver = PVE::Storage->can( 'APIVER' ) or return 0;
+  return $apiver->() >= 17;
+}
+
 sub plugindata {
   return {
     content => [ { images => 1, rootdir => 1, none => 1 }, { images => 1, rootdir => 1 } ],
-    format  => [ { raw    => 1 },                          "raw" ],
+
+    format => [ { raw => 1 }, 'raw' ],
+
+    # PVE hands the token to the hooks instead of writing it to storage.cfg.
+    'sensitive-properties' => { token => 1 },
+
+    # From storage API 17 on, PVE lets the plugin use only its own properties and the common ones.
+    ( isolates_properties() ? ( 'isolate-properties' => 1 ) : () ),
+
+    # The web UI of PVE 9.3 builds the dialog of the storage from these; older versions ignore them.
+    meta => { 'display-name' => 'Pure Storage FlashArray' },
+
+    # The shared schema would offer qcow2, subvol and vmdk for the format.
+    'hidden-properties'   => { format => 1 },
+    'advanced-properties' => { map { $_ => 1 } qw( hgsuffix vnprefix check_ssl token_ttl debug pgroup_sync_interval ) },
   };
 }
 
 sub properties {
-  return {
+  my $properties = {
     hgsuffix => {
-      description => "Host group suffx.",
+      title       => 'Host group suffix (optional)',
+      description => "Host group suffix.",
       type        => 'string',
       default     => $default_hgsuffix
     },
     address => {
+      title       => 'Management address',
       description => "PureStorage Management IP address or DNS name.",
       type        => 'string'
     },
     token => {
+      title       => 'API token',
       description => "Storage API token.",
       type        => 'string'
     },
     podname => {
+      title       => 'Pod (optional)',
       description => "PureStorage pod name",
       type        => 'string'
     },
     vnprefix => {
+      title       => 'Volume name prefix (optional)',
       description => "Prefix to add to volume name before sending it to PureStorage array",
       type        => 'string'
     },
     check_ssl => {
+      title       => 'Verify TLS certificate (optional)',
       description => "Verify the server's TLS certificate",
       type        => 'boolean',
       default     => 'no'
     },
     protocol => {
+      title       => 'Protocol (optional)',
       description => "Set storage protocol ( iscsi | fc | nvme )",
       type        => 'string',
       default     => $default_protocol
     },
     token_ttl => {
+      title       => 'Session TTL in seconds (optional)',
       description => "Session token time-to-live in seconds.",
       type        => 'integer',
       default     => 3600                                        # Max 10h
     },
     debug => {
+      title       => 'Debug level (optional)',
       description => "Enable debug logging (0=off, 1=basic, 2=verbose, 3=trace).",
       type        => 'integer',
       minimum     => 0,
@@ -221,23 +258,37 @@ sub properties {
       default     => 0
     },
     pgroup_sync => {
+      title       => 'Protection-group snapshot sync (optional)',
       description => "Import Pure protection-group snapshots into QEMU VM snapshot trees (background; default off).",
       type        => 'boolean',
       default     => 'no'
     },
     pgroup_sync_interval => {
+      title       => 'Sync interval in seconds (optional)',
       description => "Minimum seconds between protection-group snapshot sync runs (minimum 30).",
       type        => 'integer',
       minimum     => 30,
       default     => 60
     },
   };
+
+  # Isolated, the plugin can no longer use the vgname of the LVM plugin; before API 17 declaring it would clash with LVM.
+  $properties->{ vgname } = {
+    title       => 'Volume group (optional)',
+    description => 'Pure Storage volume group that holds the volumes of the storage.',
+    type        => 'string',
+    format      => 'pve-storage-vgname',
+    }
+    if isolates_properties();
+
+  return $properties;
 }
 
 sub options {
   return {
-    address => { fixed => 1 },
-    token   => { fixed => 1 },
+    address => {},    # required, not fixed: a new name of the array or a second array (Active Cluster) changes it
+
+    token => { optional => 1 },    # sensitive properties must be optional; on_add_hook requires it
 
     hgsuffix             => { optional => 1 },
     vgname               => { optional => 1 },
@@ -254,6 +305,128 @@ sub options {
     content              => { optional => 1 },
     format               => { optional => 1 },
   };
+}
+
+### BLOCK: API token secret
+
+# PVE passes the token, a sensitive property, to these hooks instead of writing it to storage.cfg; they keep it in a
+# root-only file and a copy in storage.cfg (see on_add_hook). A storage added by an older plugin version has only the
+# copy; setting the token again creates the file.
+
+sub token_file {
+  my ( $storeid ) = @_;
+  return "$SECRET_DIR/$storeid.pw";
+}
+
+sub session_cache_file {
+  my ( $storeid, $array_index ) = @_;
+  return "$SECRET_DIR/${storeid}_array${array_index}.json";
+}
+
+# Creates the directory of the secrets when it is missing; dies when it cannot.
+sub ensure_secret_dir {
+  return if -d $SECRET_DIR;
+  File::Path::make_path( $SECRET_DIR, { mode => 0700 } );
+  $logger->( P_DEBUG, "Created secret directory: $SECRET_DIR", undef );
+  return;
+}
+
+sub remove_file {
+  my ( $file ) = @_;
+  unlink( $file ) or $!{ ENOENT } or die "unable to delete '$file' - $!\n";
+  return;
+}
+
+my %legacy_token_warned;
+
+# The API tokens of the arrays, comma-separated like the addresses.
+sub purestorage_token {
+  my ( $storeid, $scfg ) = @_;
+
+  my $token = eval { file_read_firstline( token_file( $storeid ) ) };
+  if ( $@ ) {
+    $logger->( P_WARN, "storage '$storeid': cannot read the token file, using the token in storage.cfg - $@", $scfg );
+  }
+  return $token if defined( $token ) && $token =~ /\S/;
+
+  my $legacy = $scfg->{ token };
+  return undef if !defined( $legacy );
+
+  if ( !$legacy_token_warned{ $storeid }++ ) {
+    $logger->(
+      P_WARN, "storage '$storeid' has no token file, the API token in storage.cfg is deprecated: create the file with 'pvesm set $storeid --token <token>'",
+      $scfg
+    );
+  }
+  return $legacy;
+}
+
+# The section of the storage in storage.cfg: on_update_hook gets only the options that change.
+sub storage_section {
+  my ( $storeid ) = @_;
+  return PVE::Storage::config()->{ ids }{ $storeid } // {};
+}
+
+# One API token per address and none of them blank, or every node fails on the storage. A line break would reach the
+# token file before PVE refuses to write the copy to storage.cfg.
+sub check_access {
+  my ( $address, $token ) = @_;
+  my @addresses = split( ',', $address // '', -1 );
+  my @tokens    = split( ',', $token   // '', -1 );
+
+  die "option 'address' has an empty entry\n"  if !@addresses || grep { !/\S/ } @addresses;
+  die "option 'token' contains a line break\n" if ( $token // '' ) =~ /[\r\n]/;
+  die "option 'token' has an empty entry\n"    if !@tokens || grep { !/\S/ } @tokens;
+  die "option 'address' has " . @addresses . " entries and option 'token' " . @tokens . ": give one token per address\n" if @addresses != @tokens;
+  return;
+}
+
+sub set_token {
+  my ( $storeid, $token ) = @_;
+  ensure_secret_dir();
+  PVE::Tools::file_set_contents( token_file( $storeid ), "$token\n" );
+  return;
+}
+
+# Older plugin versions read the token only from storage.cfg and cannot load a section without one: on such a node
+# pvesm status fails and every write of storage.cfg is refused. The hooks keep a copy of the token there (deprecated),
+# so that both versions work in one cluster. PVE writes $scfg to storage.cfg after this hook.
+sub on_add_hook {
+  my ( $class, $storeid, $scfg, %param ) = @_;
+  my $token = $param{ token } // die "missing value for required option 'token'\n";
+  check_access( $scfg->{ address }, $token );
+  set_token( $storeid, $token );
+  $scfg->{ token } = $token;
+  return;
+}
+
+# PVE merges $update into storage.cfg after this hook. Storage API 13 and newer call it through the inherited
+# on_update_hook_full, older versions (PVE 8.4: API 11) call it directly.
+sub on_update_hook {
+  my ( $class, $storeid, $update, %param ) = @_;
+  my $sets_token = exists( $param{ token } );
+  return if !$sets_token && !exists( $update->{ address } );
+
+  my $section = storage_section( $storeid );
+  my $token;
+  if ( $sets_token ) {
+    $token = $param{ token } // die "option 'token' is required and cannot be deleted\n";
+  } else {
+    $token = purestorage_token( $storeid, $section );
+  }
+  check_access( $update->{ address } // $section->{ address }, $token );
+  return if !$sets_token;
+
+  set_token( $storeid, $token );
+  $update->{ token } = $token;
+  return;
+}
+
+# The plugin talks to at most two arrays (Active Cluster), each with its own session cache.
+sub on_delete_hook {
+  my ( $class, $storeid, $scfg ) = @_;
+  remove_file( $_ ) for token_file( $storeid ), map { session_cache_file( $storeid, $_ ) } 0 .. 1;
+  return;
 }
 
 ### BLOCK: Supporting functions
@@ -887,21 +1060,11 @@ sub cleanup_partitions_on_device {
 sub get_token_cache_path {
   my ( $storeid, $array_index ) = @_;
 
-  my $cache_dir = '/etc/pve/priv/purestorage';
-
-  # Create cache directory if it doesn't exist
-  if ( !-d $cache_dir ) {
-    eval {
-      File::Path::make_path( $cache_dir, { mode => 0700 } );
-      $logger->( P_DEBUG, "Created token cache directory: $cache_dir", undef );
-    };
-    if ( $@ ) {
-      $logger->( P_WARN, "Failed to create token cache directory $cache_dir: $@", undef );
-      return undef;
-    }
+  if ( !eval { ensure_secret_dir(); 1 } ) {
+    $logger->( P_WARN, "Failed to create token cache directory $SECRET_DIR: $@", undef );
+    return undef;
   }
-
-  return "$cache_dir/${storeid}_array${array_index}.json";
+  return session_cache_file( $storeid, $array_index );
 }
 
 sub read_token_cache {
@@ -988,31 +1151,16 @@ sub is_token_valid {
   return 0;
 }
 
-sub cleanup_expired_cache {
-  my ( $cache_path, $ttl ) = @_;
-
-  return unless defined $cache_path;
-  return unless -f $cache_path;
-
-  my $token_data = read_token_cache( $cache_path );
-  return unless defined $token_data;
-
-  if ( defined $token_data->{ expires_at } ) {
-    my $now = time();
-    if ( $now >= $token_data->{ expires_at } ) {
-      $logger->( P_DEBUG, "Cleaning up expired token cache: $cache_path", undef );
-      eval { unlink $cache_path };
-      if ( $@ ) {
-        $logger->( P_WARN, "Failed to delete expired cache $cache_path: $@", undef );
-      }
-    }
-  }
-}
-
 ### BLOCK: API Helper functions => PVE::Storage::Custom::PureStoragePlugin::sub::api_helpers
 
+# A session belongs to one array and one API token: a session cached for another address or token is not used.
+sub session_key {
+  my ( $url, $token ) = @_;
+  return sha256_hex( "$url\n$token" );
+}
+
 sub load_auth_token {
-  my ( $storeid, $array_index, $scfg ) = @_;
+  my ( $storeid, $array_index, $scfg, $key ) = @_;
 
   my $cache_path = defined( $storeid ) ? get_token_cache_path( $storeid, $array_index ) : undef;
   my $ttl        = $scfg->{ token_ttl } || 3600;
@@ -1020,7 +1168,8 @@ sub load_auth_token {
   # Try in-memory cache first (fastest, no I/O)
   my $mem_token_key      = '_auth_token' . $array_index;
   my $mem_request_id_key = '_request_id' . $array_index;
-  if ( defined( $scfg->{ $mem_token_key } ) && $scfg->{ $mem_token_key } ne '' ) {
+  my $mem_session_key    = '_session_key' . $array_index;
+  if ( defined( $scfg->{ $mem_token_key } ) && $scfg->{ $mem_token_key } ne '' && ( $scfg->{ $mem_session_key } // '' ) eq $key ) {
     $logger->( P_VERB, "Using cached token from memory", $scfg );
     return ( $scfg->{ $mem_token_key }, $scfg->{ $mem_request_id_key }, $cache_path, $ttl );
   }
@@ -1028,13 +1177,14 @@ sub load_auth_token {
   # Try file cache
   if ( $cache_path ) {
     my $cached_token = read_token_cache( $cache_path );
-    if ( $cached_token && is_token_valid( $cached_token, $ttl ) ) {
+    if ( $cached_token && ( $cached_token->{ key } // '' ) eq $key && is_token_valid( $cached_token, $ttl ) ) {
       my $age = time() - $cached_token->{ created_at };
       $logger->( P_DEBUG, "Using cached token from file (age: ${age}s)", $scfg );
 
       # Update in-memory cache for faster access next time
       $scfg->{ $mem_token_key }      = $cached_token->{ auth_token };
       $scfg->{ $mem_request_id_key } = $cached_token->{ request_id };
+      $scfg->{ $mem_session_key }    = $key;
       return ( $cached_token->{ auth_token }, $cached_token->{ request_id }, $cache_path, $ttl );
     }
   }
@@ -1058,6 +1208,7 @@ sub save_token_to_cache {
   my $token_data = {
     auth_token => $config->{ auth_token },
     request_id => $config->{ request_id },
+    key        => session_key( $config->{ url }, $config->{ token } ),
     created_at => $now,
     ttl        => $ttl,
     expires_at => $now + $ttl
@@ -1080,14 +1231,6 @@ sub save_token_to_cache {
   if ( $@ ) {
     $logger->( P_WARN, "Failed to write token cache: $@", undef );
   }
-}
-
-sub cleanup_token_cache {
-  my ( $config ) = @_;
-
-  return unless $config->{ cache_path };
-
-  eval { cleanup_expired_cache( $config->{ cache_path }, $config->{ ttl } || 3600 ); };
 }
 
 # The array has rejected this session. TTL cleanup is not enough: a controller failover
@@ -1135,6 +1278,7 @@ sub try_cached_token {
 
   my $cached_token = read_token_cache( $config->{ cache_path } );
   return 0 unless $cached_token && $cached_token->{ auth_token };
+  return 0 unless ( $cached_token->{ key } // '' ) eq session_key( $config->{ url }, $config->{ token } );
   return 0 unless is_token_valid( $cached_token, $config->{ ttl } || 3600 );
 
   my $age = time() - $cached_token->{ created_at };
@@ -1181,8 +1325,8 @@ sub purestorage_api_call {
   my $content;
   my $url;
 
-  my @urls   = split( ',', $scfg->{ address } // '' );
-  my @tokens = split( ',', $scfg->{ token }   // '' );
+  my @urls   = split( ',', $scfg->{ address }                   // '' );
+  my @tokens = split( ',', purestorage_token( $storeid, $scfg ) // '' );
 
   my $array_count        = 0;
   my $success_count      = 0;
@@ -1203,7 +1347,7 @@ sub purestorage_api_call {
     $fatal->( "Pure Storage \"$cf\" parameter" . ( $i == 0 ? '' : ' for second array' ) . " is not defined.", $scfg ) unless $cf eq '';
 
     # Load auth token (file cache → memory cache → undef)
-    my ( $auth_token, $request_id, $cache_path, $ttl ) = load_auth_token( $storeid, $i, $scfg );
+    my ( $auth_token, $request_id, $cache_path, $ttl ) = load_auth_token( $storeid, $i, $scfg, session_key( $url, $token ) );
 
     my $config = {
       ua         => $ua,
@@ -1222,11 +1366,13 @@ sub purestorage_api_call {
     if ( $error == ERROR_TOKEN_UPDATED
       || ( defined $config->{ auth_token } && $config->{ auth_token } ne ( $auth_token // '' ) ) )
     {
-      $scfg->{ '_auth_token' . $i } = $config->{ auth_token };
-      $scfg->{ '_request_id' . $i } = $config->{ request_id };
+      $scfg->{ '_auth_token' . $i }  = $config->{ auth_token };
+      $scfg->{ '_request_id' . $i }  = $config->{ request_id };
+      $scfg->{ '_session_key' . $i } = session_key( $url, $token );
     } elsif ( $config->{ session_invalidated } ) {
       delete $scfg->{ '_auth_token' . $i };
       delete $scfg->{ '_request_id' . $i };
+      delete $scfg->{ '_session_key' . $i };
     }
 
     # Handle ignorable API errors. Separate from the session branch above:
@@ -1544,10 +1690,10 @@ sub purestorage_get_existing_volume_info {
 }
 
 sub purestorage_get_wwn {
-  my ( $class, $scfg, $volname ) = @_;
+  my ( $class, $scfg, $volname, $storeid ) = @_;
   $logger->( P_DEBUG, "purestorage_get_wwn", $scfg );
 
-  my $volume = $class->purestorage_get_existing_volume_info( $scfg, $volname );
+  my $volume = $class->purestorage_get_existing_volume_info( $scfg, $volname, $storeid );
   return get_device_path_wwn( $volume->{ serial } ) if $volume;
 
   $logger->( P_WARN, "Can't get volume \"$volname\" info", $scfg );
@@ -2501,8 +2647,14 @@ sub parse_volname {
   return 0;
 }
 
+# The storage id is not part of the filesystem_path API, so path() passes it: the volume lookup needs it for the API token.
+sub path {
+  my ( $class, $scfg, $volname, $storeid, $snapname ) = @_;
+  return $class->filesystem_path( $scfg, $volname, $snapname, $storeid );
+}
+
 sub filesystem_path {
-  my ( $class, $scfg, $volname, $snapname ) = @_;
+  my ( $class, $scfg, $volname, $snapname, $storeid ) = @_;
   $logger->( P_DEBUG, "filesystem_path", $scfg );
 
   $fatal->( "filesystem_path: snapshot is not implemented ($snapname)", $scfg ) if defined( $snapname );
@@ -2510,7 +2662,7 @@ sub filesystem_path {
   # do we even need this?
   my ( $vtype, undef, $vmid ) = $class->parse_volname( $volname );
 
-  my ( $path, $wwid ) = $class->purestorage_get_wwn( $scfg, $volname );
+  my ( $path, $wwid ) = $class->purestorage_get_wwn( $scfg, $volname, $storeid );
 
   if ( !defined( $path ) || !defined( $vmid ) || !defined( $vtype ) ) {
     return wantarray ? ( "", "", "", "" ) : "";
@@ -2746,7 +2898,7 @@ sub volume_size_info {
   my ( $class, $scfg, $storeid, $volname, $timeout ) = @_;
   $logger->( P_DEBUG, "volume_size_info", $scfg );
 
-  my $volume = $class->purestorage_get_existing_volume_info( $scfg, $volname );
+  my $volume = $class->purestorage_get_existing_volume_info( $scfg, $volname, $storeid );
 
   $fatal->( "PureStorage API :: No volume data found for \"$volname\"", $scfg ) unless $volume;
 
@@ -2783,7 +2935,7 @@ sub wait_for_volume_path {
 sub map_volume {
   my ( $class, $storeid, $scfg, $volname, $snapname, $hints ) = @_;
   $logger->( P_DEBUG, "map_volume", $scfg );
-  my ( $path, $wwid ) = $class->purestorage_get_wwn( $scfg, $volname );
+  my ( $path, $wwid ) = $class->purestorage_get_wwn( $scfg, $volname, $storeid );
 
   $logger->( P_DEBUG, "Mapping volume \"$volname\" with WWN: " . uc( $wwid ) . ".", $scfg );
 
@@ -2839,7 +2991,7 @@ sub purestorage_unmap_volume {
   my ( $class, $storeid, $scfg, $volname, $after_offline ) = @_;
   $logger->( P_DEBUG, "purestorage_unmap_volume", $scfg );
 
-  my ( $path, $wwid ) = $class->purestorage_get_wwn( $scfg, $volname );
+  my ( $path, $wwid ) = $class->purestorage_get_wwn( $scfg, $volname, $storeid );
   my $linked = $path ne '' && -b $path;
   my ( $device_path, @slaves ) = $linked ? block_device_slaves( $path ) : ( undef );
 
@@ -3131,13 +3283,6 @@ sub volume_has_feature {
   }
   return 1 if $features->{ $feature }->{ $key };
   return undef;
-}
-
-sub on_update_hook_full {
-  my ( $class, $storeid, $scfg, $updated_props, $deleted_props ) = @_;
-  $logger->( P_DEBUG, "on_update_hook_full", $scfg );
-
-  return;
 }
 
 # APIVER 14: stable backend identity independent of storage.cfg naming.

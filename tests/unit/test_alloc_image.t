@@ -14,7 +14,7 @@ my $alloc  = $plugin->can( 'alloc_image' ) // BAIL_OUT( "$plugin has no alloc_im
 # that the content API of PVE appends must not reach it.
 my @created;
 {
-  no warnings 'redefine';
+  no warnings qw( redefine once );
   *PVE::Storage::Custom::PureStoragePlugin::purestorage_create_volume = sub {
     my ( $class, $scfg, $name, $size ) = @_;
     push @created, [ $name, $size ];

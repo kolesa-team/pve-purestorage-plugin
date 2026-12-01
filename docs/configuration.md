@@ -3,7 +3,7 @@
 > [!TIP]
 > If you are using a cluster setup - this step needs to be executed only on one node of the cluster - corosync will do the rest for you.
 
-After installing the plugin, you need to configure Proxmox VE to use it. Since Proxmox VE does not currently support adding custom storage plugins via the GUI, you will need to open shell and use `pvesm` command to add it:
+After installing the plugin, add the storage: in the web UI of Proxmox VE 9.3 and newer (Datacenter → Storage → Add), or on any version with `pvesm`:
 
 ```bash
 pvesm add purestorage <storage_id> \
@@ -15,7 +15,9 @@ pvesm add purestorage <storage_id> \
    --content images
 ```
 
-Alternatively, edit the storage configuration file `/etc/pve/storage.cfg`:
+The token is kept in `/etc/pve/priv/purestorage/<storage_id>.pw` (root only), with a [deprecated copy](#api-token-in-storagecfg-deprecated) in `storage.cfg`. Change it with `pvesm set <storage_id> --token <purestorage_api_token>`.
+
+The entry that `pvesm add` creates:
 
 ```text
 purestorage: <storage_id>
@@ -33,8 +35,8 @@ purestorage: <storage_id>
 | --------- | ----------- |
 | storage_id | The storage identifier (name under which it will appear in the Storage list) |
 | nodes | (`optional`) A comma-separated list of Proxmox node names. Use this parameter to limit the plugin to specific nodes in your cluster. If omitted, the storage is available to all nodes. |
-| address | The URL or IP address of the Pure Storage API endpoint. Ensure that the Proxmox VE nodes can reach this address over the network. For high availability or Active Cluster configuration (experimental), you can specify multiple arrays separated by commas (e.g., `https://array1.example.com,https://array2.example.com`). When multiple arrays are specified, the plugin automatically connects volumes to hosts on all arrays. |
-| token | The API token used for authentication with the Pure Storage array. This token must have sufficient permissions to create and manage volumes. For multiple arrays, specify tokens separated by commas in the same order as addresses. Each token must have permissions for its corresponding array. |
+| address | The URL or IP address of the Pure Storage API endpoint. Ensure that the Proxmox VE nodes can reach this address over the network. For high availability or Active Cluster configuration (experimental), you can specify multiple arrays separated by commas (e.g., `https://array1.example.com,https://array2.example.com`). When multiple arrays are specified, the plugin automatically connects volumes to hosts on all arrays. Change it only for a new name of the same array or to add the second array of an Active Cluster: volumes the new address does not have stop working. Addresses and tokens must be lists of the same length without empty entries. |
+| token | The API token used for authentication with the Pure Storage array. This token must have sufficient permissions to create and manage volumes. For multiple arrays, specify tokens separated by commas in the same order as addresses. Each token must have permissions for its corresponding array. Required, cannot be deleted; kept in `/etc/pve/priv/purestorage/<storage_id>.pw` with a [deprecated copy](#api-token-in-storagecfg-deprecated) in `storage.cfg`. |
 | vgname | (`optional`, conflicts with `podname`) The volume group name where virtual disks will be stored. This should match the configuration on your Pure Storage array. |
 | podname | (`optional`, conflicts with `vgname`) The pod name where virtual disks will be stored. This should match the configuration on your Pure Storage array. |
 | vnprefix | (`optional`) The prefix to prepend to name of virtual disks. |
@@ -51,13 +53,21 @@ purestorage: <storage_id>
 
 Active Cluster (multiple arrays, experimental): list the addresses and the tokens in the same order, and the plugin connects every volume to the host on all arrays:
 
-```text
-purestorage: pure-cluster
-  address https://array1.example.com,https://array2.example.com
-  token token1,token2
-  vgname pure_vg
-  content images
+```bash
+pvesm add purestorage pure-cluster \
+   --address https://array1.example.com,https://array2.example.com \
+   --token token1,token2 \
+   --vgname pure_vg \
+   --content images
 ```
+
+## API token in storage.cfg (deprecated)
+
+Older plugin versions read the token only from `storage.cfg` and cannot load a section without it: `pvesm status` fails with `storage '<storage_id>' does not exist`, writes of the storage configuration with `unknown section type ''`. So this version writes the token to both places; a future version stops writing the copy.
+
+- A storage without a token file (added by an older version or by hand) uses the copy and logs a deprecation warning. `pvesm set <storage_id> --token <purestorage_api_token>` creates the file.
+- In a mixed cluster, add a storage, change its token and remove it only on a node with this version: a hand edit of `storage.cfg` changes only the copy, and an older version leaves the token file behind, which a storage re-added under the same id then uses.
+- While the copy exists, the token is readable by the `www-data` group, through `pvesh get /storage/<storage_id>` and in `pvereport`.
 
 ## Linux containers (LXC)
 

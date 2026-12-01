@@ -12,6 +12,10 @@ use HTTP::Response ();
 use PluginLoader;
 
 my $plugin = PluginLoader::load();
+
+# The API call reads the token file of the storage: keep it away from /etc/pve/priv/purestorage of the node.
+no warnings 'once';
+local $PVE::Storage::Custom::PureStoragePlugin::SECRET_DIR = tempdir( CLEANUP => 1 );
 my %fn;
 $fn{ $_ } = $plugin->can( $_ ) // BAIL_OUT( "$plugin has no $_" ) for qw( plugin_user_agent purestorage_api_call );
 
