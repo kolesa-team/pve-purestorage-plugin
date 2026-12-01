@@ -15,6 +15,7 @@ use PVE::INotify    ();
 use PVE::SafeSyslog qw(syslog);
 use Sys::Syslog     qw(:macros);
 
+use Digest::SHA    qw( sha256_hex );
 use JSON::XS       qw( decode_json encode_json );
 use LWP::UserAgent ();
 use HTTP::Headers  ();
@@ -1150,31 +1151,16 @@ sub is_token_valid {
   return 0;
 }
 
-sub cleanup_expired_cache {
-  my ( $cache_path, $ttl ) = @_;
-
-  return unless defined $cache_path;
-  return unless -f $cache_path;
-
-  my $token_data = read_token_cache( $cache_path );
-  return unless defined $token_data;
-
-  if ( defined $token_data->{ expires_at } ) {
-    my $now = time();
-    if ( $now >= $token_data->{ expires_at } ) {
-      $logger->( P_DEBUG, "Cleaning up expired token cache: $cache_path", undef );
-      eval { unlink $cache_path };
-      if ( $@ ) {
-        $logger->( P_WARN, "Failed to delete expired cache $cache_path: $@", undef );
-      }
-    }
-  }
-}
-
 ### BLOCK: API Helper functions => PVE::Storage::Custom::PureStoragePlugin::sub::api_helpers
 
+# A session belongs to one array and one API token: a session cached for another address or token is not used.
+sub session_key {
+  my ( $url, $token ) = @_;
+  return sha256_hex( "$url\n$token" );
+}
+
 sub load_auth_token {
-  my ( $storeid, $array_index, $scfg ) = @_;
+  my ( $storeid, $array_index, $scfg, $key ) = @_;
 
   my $cache_path = defined( $storeid ) ? get_token_cache_path( $storeid, $array_index ) : undef;
   my $ttl        = $scfg->{ token_ttl } || 3600;
@@ -1182,7 +1168,8 @@ sub load_auth_token {
   # Try in-memory cache first (fastest, no I/O)
   my $mem_token_key      = '_auth_token' . $array_index;
   my $mem_request_id_key = '_request_id' . $array_index;
-  if ( defined( $scfg->{ $mem_token_key } ) && $scfg->{ $mem_token_key } ne '' ) {
+  my $mem_session_key    = '_session_key' . $array_index;
+  if ( defined( $scfg->{ $mem_token_key } ) && $scfg->{ $mem_token_key } ne '' && ( $scfg->{ $mem_session_key } // '' ) eq $key ) {
     $logger->( P_VERB, "Using cached token from memory", $scfg );
     return ( $scfg->{ $mem_token_key }, $scfg->{ $mem_request_id_key }, $cache_path, $ttl );
   }
@@ -1190,13 +1177,14 @@ sub load_auth_token {
   # Try file cache
   if ( $cache_path ) {
     my $cached_token = read_token_cache( $cache_path );
-    if ( $cached_token && is_token_valid( $cached_token, $ttl ) ) {
+    if ( $cached_token && ( $cached_token->{ key } // '' ) eq $key && is_token_valid( $cached_token, $ttl ) ) {
       my $age = time() - $cached_token->{ created_at };
       $logger->( P_DEBUG, "Using cached token from file (age: ${age}s)", $scfg );
 
       # Update in-memory cache for faster access next time
       $scfg->{ $mem_token_key }      = $cached_token->{ auth_token };
       $scfg->{ $mem_request_id_key } = $cached_token->{ request_id };
+      $scfg->{ $mem_session_key }    = $key;
       return ( $cached_token->{ auth_token }, $cached_token->{ request_id }, $cache_path, $ttl );
     }
   }
@@ -1220,6 +1208,7 @@ sub save_token_to_cache {
   my $token_data = {
     auth_token => $config->{ auth_token },
     request_id => $config->{ request_id },
+    key        => session_key( $config->{ url }, $config->{ token } ),
     created_at => $now,
     ttl        => $ttl,
     expires_at => $now + $ttl
@@ -1242,14 +1231,6 @@ sub save_token_to_cache {
   if ( $@ ) {
     $logger->( P_WARN, "Failed to write token cache: $@", undef );
   }
-}
-
-sub cleanup_token_cache {
-  my ( $config ) = @_;
-
-  return unless $config->{ cache_path };
-
-  eval { cleanup_expired_cache( $config->{ cache_path }, $config->{ ttl } || 3600 ); };
 }
 
 # The array has rejected this session. TTL cleanup is not enough: a controller failover
@@ -1297,6 +1278,7 @@ sub try_cached_token {
 
   my $cached_token = read_token_cache( $config->{ cache_path } );
   return 0 unless $cached_token && $cached_token->{ auth_token };
+  return 0 unless ( $cached_token->{ key } // '' ) eq session_key( $config->{ url }, $config->{ token } );
   return 0 unless is_token_valid( $cached_token, $config->{ ttl } || 3600 );
 
   my $age = time() - $cached_token->{ created_at };
@@ -1365,7 +1347,7 @@ sub purestorage_api_call {
     $fatal->( "Pure Storage \"$cf\" parameter" . ( $i == 0 ? '' : ' for second array' ) . " is not defined.", $scfg ) unless $cf eq '';
 
     # Load auth token (file cache → memory cache → undef)
-    my ( $auth_token, $request_id, $cache_path, $ttl ) = load_auth_token( $storeid, $i, $scfg );
+    my ( $auth_token, $request_id, $cache_path, $ttl ) = load_auth_token( $storeid, $i, $scfg, session_key( $url, $token ) );
 
     my $config = {
       ua         => $ua,
@@ -1384,11 +1366,13 @@ sub purestorage_api_call {
     if ( $error == ERROR_TOKEN_UPDATED
       || ( defined $config->{ auth_token } && $config->{ auth_token } ne ( $auth_token // '' ) ) )
     {
-      $scfg->{ '_auth_token' . $i } = $config->{ auth_token };
-      $scfg->{ '_request_id' . $i } = $config->{ request_id };
+      $scfg->{ '_auth_token' . $i }  = $config->{ auth_token };
+      $scfg->{ '_request_id' . $i }  = $config->{ request_id };
+      $scfg->{ '_session_key' . $i } = session_key( $url, $token );
     } elsif ( $config->{ session_invalidated } ) {
       delete $scfg->{ '_auth_token' . $i };
       delete $scfg->{ '_request_id' . $i };
+      delete $scfg->{ '_session_key' . $i };
     }
 
     # Handle ignorable API errors. Separate from the session branch above:

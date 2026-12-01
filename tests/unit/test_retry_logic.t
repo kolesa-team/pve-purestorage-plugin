@@ -5,6 +5,7 @@ use warnings;
 use FindBin;
 use lib "$FindBin::Bin/lib";
 use Test::More;
+use File::Temp qw( tempdir );
 use HTTP::Response;
 use JSON::XS   qw( encode_json );
 use File::Temp qw( tempdir );
@@ -14,6 +15,7 @@ my $plugin      = PluginLoader::load();
 my $request     = $plugin->can( 'purestorage_http_request' ) // BAIL_OUT( "$plugin has no purestorage_http_request" );
 my $write_cache = $plugin->can( 'write_token_cache' )        // BAIL_OUT( "$plugin has no write_token_cache" );
 my $read_cache  = $plugin->can( 'read_token_cache' )         // BAIL_OUT( "$plugin has no read_token_cache" );
+my $session_key = $plugin->can( 'session_key' )              // BAIL_OUT( "$plugin has no session_key" );
 my ( $SUCCESS, $API_ERROR, $NETWORK_ERROR ) = map { $plugin->can( $_ )->() } qw( ERROR_SUCCESS ERROR_API_ERROR ERROR_NETWORK_ERROR );
 
 # A user agent that answers from a script and records the requests it got.
@@ -52,6 +54,7 @@ sub rejected_cache {
     {
       auth_token => $token,
       request_id => 'req-old',
+      key        => $session_key->( 'https://array.test', 'api-token-1' ),
       created_at => $now,
       ttl        => 3600,
       expires_at => $now + 3600
@@ -186,7 +189,6 @@ sub rejected_cache {
 # --- an ignorable connection error after a re-login is still success ---
 # purestorage_api_call builds its own user agent, so the script is on LWP::UserAgent::request.
 {
-  no strict 'refs';
   no warnings qw( redefine once );
   my @responses = (
     json_response( 401, { errors => [ { message => 'Invalid session.' } ] } ),
@@ -201,10 +203,11 @@ sub rejected_cache {
   };
 
   my $scfg = {
-    address      => 'https://array.test',
-    token        => 'api-token-1',
-    check_ssl    => 1,
-    _auth_token0 => 'session-old'
+    address       => 'https://array.test',
+    token         => 'api-token-1',
+    check_ssl     => 1,
+    _auth_token0  => 'session-old',
+    _session_key0 => $session_key->( 'https://array.test', 'api-token-1' ),
   };
   my $action = {
     name   => 'delete volume connection',
@@ -217,6 +220,42 @@ sub rejected_cache {
   ok( eval { $api->( $scfg, $action, 1, 'pure1' ); 1 }, 'the call returns after a re-login and "Connection does not exist."' )
     or diag( $@ );
   is( $scfg->{ _auth_token0 }, 'session-new', 'the new session is stored on the storage config' );
+}
+
+# --- a session belongs to one array and one API token: after the address or the token of the storage changes, a
+# session cached for the old pair would be sent to the new array until the cache aged out (up to 0.8 x token_ttl) ---
+{
+  my $cache = tempdir( CLEANUP => 1 ) . '/pure1_array0.json';
+  my $first = ScriptedUA->new( json_response( 200, {}, 'x-auth-token' => 'session-a' ), json_response( 200, { items => [] } ) );
+  $request->( config( $first, url => 'https://a.test', auth_token => undef, cache_path => $cache ), 'volumes', 'GET', 0 );
+
+  my $ua = ScriptedUA->new( json_response( 200, {}, 'x-auth-token' => 'session-b' ), json_response( 200, { items => [] } ) );
+  $request->( config( $ua, url => 'https://b.test', auth_token => undef, cache_path => $cache ), 'volumes', 'GET', 0 );
+  my @seen = $ua->seen;
+  like( $seen[0]->uri, qr{^https://b\.test/.*/login$}, 'a session cached for another array is not used: the new array gets a login' );
+
+  $ua = ScriptedUA->new( json_response( 200, {}, 'x-auth-token' => 'session-c' ), json_response( 200, { items => [] } ) );
+  $request->( config( $ua, url => 'https://b.test', token => 'api-token-2', auth_token => undef, cache_path => $cache ), 'volumes', 'GET', 0 );
+  like( ( $ua->seen )[0]->uri, qr{/login$}, 'a session cached for another API token is not used' );
+}
+
+# --- the session cached in the file is used by the next call only for the same array and API token ---
+{
+  no warnings qw( redefine once );
+  local $PVE::Storage::Custom::PureStoragePlugin::SECRET_DIR = tempdir( CLEANUP => 1 );
+  my @seen;
+  local *LWP::UserAgent::request = sub {
+    my ( $self, $req ) = @_;
+    push @seen, $req;
+    my $r = $req->uri->path =~ m{/login$} ? json_response( 200, {}, 'x-auth-token' => 'session-' . scalar @seen ) : json_response( 200, { items => [] } );
+    $r->request( $req );
+    return $r;
+  };
+  my $call = $plugin->can( 'purestorage_api_call' );
+  $call->( { address => 'https://a.test', token => 't1', check_ssl => 1 }, { type => 'volumes', method => 'GET' }, 0, 'pure1' );
+  @seen = ();
+  $call->( { address => 'https://b.test', token => 't1', check_ssl => 1 }, { type => 'volumes', method => 'GET' }, 0, 'pure1' );
+  like( $seen[0]->uri, qr{^https://b\.test/.*/login$}, 'a new address of the storage logs in instead of reusing the cached session' );
 }
 
 done_testing;
