@@ -15,7 +15,7 @@ my $resize = $plugin->can( 'multipath_resize_map' ) // BAIL_OUT( "$plugin has no
 my @calls;
 my $failures;
 {
-  no warnings 'redefine';
+  no warnings qw( redefine once );
 
   # the real exec_command stands between the code and this stub: its return values are part of what is tested
   *PVE::Storage::Custom::PureStoragePlugin::run_command = sub {

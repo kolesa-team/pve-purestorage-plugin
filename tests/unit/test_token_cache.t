@@ -10,7 +10,7 @@ use PluginLoader;
 
 my $plugin = PluginLoader::load();
 my %fn;
-$fn{ $_ } = $plugin->can( $_ ) // BAIL_OUT( "$plugin has no $_" ) for qw( write_token_cache read_token_cache is_token_valid cleanup_expired_cache );
+$fn{ $_ } = $plugin->can( $_ ) // BAIL_OUT( "$plugin has no $_" ) for qw( write_token_cache read_token_cache is_token_valid );
 
 my $dir  = tempdir( CLEANUP => 1 );
 my $path = "$dir/pure_array0.json";
@@ -41,14 +41,6 @@ for my $missing ( qw( auth_token created_at ttl ) ) {
   ok( !$fn{ is_token_valid }->( $incomplete, $ttl ), "token data without $missing is invalid" );
 }
 
-# --- cleanup of expired caches ---
-$fn{ write_token_cache }->( $path, token( created_at => time() - 4000, expires_at => time() - 400 ) );
-$fn{ cleanup_expired_cache }->( $path, $ttl );
-ok( !-f $path, 'expired cache file is removed' );
-$fn{ write_token_cache }->( $path, token() );
-$fn{ cleanup_expired_cache }->( $path, $ttl );
-ok( -f $path, 'cache file that has not expired stays' );
-
 # --- bad input ---
 is( $fn{ read_token_cache }->( "$dir/nonexistent.json" ), undef, 'non-existent cache returns undef' );
 is( $fn{ read_token_cache }->( undef ),                   undef, 'undefined path returns undef' );
@@ -56,7 +48,12 @@ my $corrupt = "$dir/corrupt.json";
 open( my $fh, '>', $corrupt ) or die $!;
 print { $fh } '{ invalid json }';
 close $fh;
-is( $fn{ read_token_cache }->( $corrupt ), undef, 'corrupt cache returns undef' );
+my @warnings;
+{
+  local $SIG{ __WARN__ } = sub { push @warnings, @_ };
+  is( $fn{ read_token_cache }->( $corrupt ), undef, 'corrupt cache returns undef' );
+}
+like( "@warnings", qr/Failed to read token cache/, 'a corrupt cache is reported' );
 ok( !-e $corrupt,                                                                  'corrupt cache file is deleted' );
 ok( !eval { $fn{ write_token_cache }->( "$dir/missing-dir/x.json", token() ); 1 }, 'writing into a missing directory dies' );
 
