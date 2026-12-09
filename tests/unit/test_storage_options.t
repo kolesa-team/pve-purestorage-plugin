@@ -12,6 +12,7 @@ my $plugin = PluginLoader::load();
 # A fixed option can only be set when the storage is added: the web UI greys it out and 'pvesm set' refuses it.
 # The address has to change when the array gets a new name or a second array joins (Active Cluster).
 is_deeply( $plugin->options()->{ address }, {}, 'the address is required when adding a storage and can be changed later' );
+is( $plugin->options()->{ protocol }{ fixed }, 1, 'the protocol is fixed after the storage is added' );
 
 # The web UI of PVE 9.3 builds the dialog from this metadata; PVE 8 has no such dialog and ignores it.
 my $data = $plugin->plugindata();

@@ -51,8 +51,11 @@ use constant {
   TOKEN_STATE_CACHED => 2,      # Have valid cached session token
 };
 
-our $SYSFS_BLOCK          = '/sys/block';            # a package variable so that unit tests can point it at a fake tree
-our $PATH_REMOVAL_TIMEOUT = 10;                      # seconds the kernel gets to drop the deleted paths
+our $SYSFS_BLOCK    = '/sys/block';                                    # a package variable so that unit tests can point it at a fake tree
+our $NVME_MULTIPATH = '/sys/module/nvme_core/parameters/multipath';    # native NVMe multipath; tests point it at a file
+our $NVME_CLI;                                                         # nvme-cli binary; tests set it, otherwise /usr/sbin/nvme or /usr/bin/nvme
+our $NVME_MAP_TIMEOUT     = 30;                                        # seconds map_volume waits for the nvme-eui device
+our $PATH_REMOVAL_TIMEOUT = 10;                                        # seconds the kernel gets to drop the deleted paths
 our $STATUS_MARKER_DIR    = '/run/pve-purestorage'
   ;    # the state of the plugin on this node (a failed status, the protection-group sync); a package variable so that unit tests can point it elsewhere
 our $STATUS_BACKOFF  = 30;    # seconds a storage stays inactive after a failed status
@@ -67,6 +70,7 @@ our $PLUGIN_VERSION = '';                   # stamped with the tag version by th
 
 my $PSFA_API               = '2.26';
 my $purestorage_wwn_prefix = '3624a9370';
+my $nvme_nqn_prefix        = 'nqn.2010-06.com.purestorage:flasharray.';
 my $default_hgsuffix       = "";
 my $default_protocol       = 'iscsi';
 
@@ -239,8 +243,9 @@ sub properties {
     },
     protocol => {
       title       => 'Protocol (optional)',
-      description => "Set storage protocol ( iscsi | fc | nvme )",
+      description => "Storage protocol (iscsi, fc or nvme-tcp). Fixed after the storage is added.",
       type        => 'string',
+      enum        => [qw( iscsi fc nvme-tcp )],
       default     => $default_protocol
     },
     token_ttl => {
@@ -295,7 +300,7 @@ sub options {
     podname              => { optional => 1 },
     vnprefix             => { optional => 1 },
     check_ssl            => { optional => 1 },
-    protocol             => { optional => 1 },
+    protocol             => { optional => 1, fixed => 1 },    # iSCSI and NVMe/TCP are different storages; a disk moves by migration
     token_ttl            => { optional => 1 },
     debug                => { optional => 1 },
     pgroup_sync          => { optional => 1 },
@@ -393,6 +398,7 @@ sub set_token {
 # so that both versions work in one cluster. PVE writes $scfg to storage.cfg after this hook.
 sub on_add_hook {
   my ( $class, $storeid, $scfg, %param ) = @_;
+  check_protocol( $scfg );
   my $token = $param{ token } // die "missing value for required option 'token'\n";
   check_access( $scfg->{ address }, $token );
   set_token( $storeid, $token );
@@ -760,6 +766,106 @@ sub get_device_path_wwn {
   my $wwn  = lc( $purestorage_wwn_prefix . $serial );
   my $path = '/dev/disk/by-id/wwn-0x' . substr( $wwn, -32 );
   return ( $path, $wwn );
+}
+
+sub storage_protocol {
+  my ( $scfg ) = @_;
+
+  return $scfg->{ protocol } // $default_protocol;
+}
+
+sub storage_api_version {
+  my $apiver = PVE::Storage->can( 'APIVER' ) or return 0;
+  return $apiver->();
+}
+
+# The kernel prints the NGUID as a UUID. The by-id name and this comparison use the 32 hex digits.
+sub normalize_nguid {
+  my ( $nguid ) = @_;
+
+  return '' unless defined $nguid;
+  $nguid = lc( $nguid );
+  $nguid =~ s/-//g;
+  return $nguid;
+}
+
+# Pure's NGUID is 00, the first 14 hex digits of the volume serial, the OUI 24a937, and the last 10.
+sub nguid_from_serial {
+  my ( $serial ) = @_;
+
+  $fatal->( "Volume serial is missing", undef ) unless length( $serial );
+  $serial = lc( $serial );
+  $fatal->( "Volume serial \"$serial\" is not 24 hex digits", undef ) unless $serial =~ /^[0-9a-f]{24}$/;
+  return '00' . substr( $serial, 0, 14 ) . '24a937' . substr( $serial, 14 );
+}
+
+sub nvme_eui_path {
+  my ( $nguid ) = @_;
+
+  return '/dev/disk/by-id/nvme-eui.' . normalize_nguid( $nguid );
+}
+
+# ($path, $id) of a volume on this node. $id is the multipath WWID, or the NGUID when the protocol is nvme-tcp.
+sub volume_host_path {
+  my ( $scfg, $serial ) = @_;
+
+  if ( storage_protocol( $scfg ) eq 'nvme-tcp' ) {
+    my $nguid = nguid_from_serial( $serial );
+    return ( nvme_eui_path( $nguid ), $nguid );
+  }
+  return get_device_path_wwn( $serial );
+}
+
+sub is_block_device {
+  my ( $path ) = @_;
+
+  return 0 if !defined( $path ) || $path eq '';
+  return -b $path;
+}
+
+# nvme-cli is not a hard dependency: iSCSI and Fibre Channel never call it.
+sub nvme_command_path {
+  my $path = $NVME_CLI;
+  if ( !length( $path // '' ) ) {
+    $path = -x '/usr/sbin/nvme' ? '/usr/sbin/nvme' : -x '/usr/bin/nvme' ? '/usr/bin/nvme' : '';
+  }
+  $fatal->( "Command 'nvme' not found. Install the nvme-cli package to use protocol nvme-tcp.", undef )
+    if !length( $path ) || !-x $path;
+  return $path;
+}
+
+# iscsi and fc on every supported PVE. nvme-tcp needs the built-in nvmeof storage, which is PVE 9.3 (API 17).
+sub check_protocol {
+  my ( $scfg ) = @_;
+
+  my $protocol = storage_protocol( $scfg );
+  return $protocol if $protocol eq 'iscsi' || $protocol eq 'fc';
+  if ( $protocol eq 'nvme' ) {
+    $fatal->( 'Protocol "nvme" is not implemented. Use nvme-tcp.', $scfg );
+  }
+  $fatal->( "Protocol: \"$protocol\" isn't a valid protocol", $scfg ) if $protocol ne 'nvme-tcp';
+
+  my $api = storage_api_version();
+  $fatal->( 'Protocol "nvme-tcp" needs Proxmox VE 9.3 (storage API 17) or newer.', $scfg ) if $api < 17;
+
+  nvme_command_path();
+  my $multipath = file_read_firstline( $NVME_MULTIPATH );
+  $fatal->( 'Native NVMe multipath is required for protocol nvme-tcp (nvme_core.multipath=Y).', $scfg )
+    unless defined( $multipath ) && $multipath =~ /^Y\b/;
+  return $protocol;
+}
+
+# True when $path is the namespace with this NGUID. udev names the link from the sysfs wwid (eui plus 32 hex
+# digits); the nguid file is the same value with dashes, so the dashes are ignored.
+sub nvme_path_confirmed {
+  my ( $path, $nguid ) = @_;
+
+  return 0 unless is_block_device( $path );
+  my $device = abs_path( $path ) // return 0;
+  my $name   = basename( $device );
+  return 0 unless $name =~ /^(nvme\d+n\d+)$/;
+  my $have = file_read_firstline( "$SYSFS_BLOCK/$1/nguid" );
+  return normalize_nguid( $have ) eq normalize_nguid( $nguid );
 }
 
 sub get_device_size {
@@ -1694,7 +1800,7 @@ sub purestorage_get_wwn {
   $logger->( P_DEBUG, "purestorage_get_wwn", $scfg );
 
   my $volume = $class->purestorage_get_existing_volume_info( $scfg, $volname, $storeid );
-  return get_device_path_wwn( $volume->{ serial } ) if $volume;
+  return volume_host_path( $scfg, $volume->{ serial } ) if $volume;
 
   $logger->( P_WARN, "Can't get volume \"$volname\" info", $scfg );
   return ( '', '' );
@@ -1772,24 +1878,26 @@ sub purestorage_remove_volume {
     $eradicate //= 0;
   }
 
-  # Clean up local device mappings before removing from Pure Storage
-  my $volume = $class->purestorage_get_volume_info( $scfg, $volname, $storeid, 0 );
-  if ( $volume && $volume->{ serial } ) {
-    my ( $path, $wwid ) = get_device_path_wwn( $volume->{ serial } );
+  # SCSI only. An nvme-tcp namespace has no multipath map; the kernel drops it when the array disconnects it.
+  if ( storage_protocol( $scfg ) ne 'nvme-tcp' ) {
+    my $volume = $class->purestorage_get_volume_info( $scfg, $volname, $storeid, 0 );
+    if ( $volume && $volume->{ serial } ) {
+      my ( $path, $wwid ) = get_device_path_wwn( $volume->{ serial } );
 
-    if ( $wwid ne '' && -e "/dev/mapper/$wwid" ) {
-      $logger->( P_DEBUG, "Cleaning up local device mappings for $wwid", $scfg );
+      if ( $wwid ne '' && -e "/dev/mapper/$wwid" ) {
+        $logger->( P_DEBUG, "Cleaning up local device mappings for $wwid", $scfg );
 
-      # 1. Remove LVM mappings on top of the device
-      cleanup_lvm_on_device( $wwid );
+        # 1. Remove LVM mappings on top of the device
+        cleanup_lvm_on_device( $wwid );
 
-      # 2. Remove partition mappings
-      cleanup_partitions_on_device( $wwid );
+        # 2. Remove partition mappings
+        cleanup_partitions_on_device( $wwid );
 
-      # 3. Remove multipath device
-      if ( multipath_check( $wwid ) ) {
-        $logger->( P_DEBUG, "Removing multipath device $wwid", $scfg );
-        exec_command( [ 'multipath', '-f', $wwid ], 0 );
+        # 3. Remove multipath device
+        if ( multipath_check( $wwid ) ) {
+          $logger->( P_DEBUG, "Removing multipath device $wwid", $scfg );
+          exec_command( [ 'multipath', '-f', $wwid ], 0 );
+        }
       }
     }
   }
@@ -1892,10 +2000,26 @@ sub purestorage_resize_volume {
 
   my $serial = $response->{ items }->[0]->{ serial } or $fatal->( "Failed to retrieve volume serial", $scfg );
 
-  my ( $path, $wwid ) = get_device_path_wwn( $serial );
+  my ( $path, $wwid ) = volume_host_path( $scfg, $serial );
 
   # return early if the volume is not mapped (normally should not happen)
-  return $size unless $path ne '' && -b $path;
+  return $size unless is_block_device( $path );
+
+  if ( storage_protocol( $scfg ) eq 'nvme-tcp' ) {
+    nvme_ns_rescan( $scfg, $storeid );
+    my $device = abs_path( $path ) // $path;
+    $logger->( P_DEBUG, "Expected size = $size", $scfg );
+
+    my $new_size;
+    my $updated_size = sub {
+      $new_size = get_device_size( $device );
+      return $new_size >= $size;
+    };
+    wait_for( $updated_size, "volume \"$volname\" size update" );
+    $logger->( P_DEBUG, "New size detected for volume \"$volname\": $new_size bytes.", $scfg );
+    $logger->( P_INFO,  "Volume \"$volname\" is resized.",                             $scfg );
+    return $new_size;
+  }
 
   my ( $device_path, @slaves ) = block_device_slaves( $path );
 
@@ -2907,6 +3031,167 @@ sub volume_size_info {
   return wantarray ? ( $volume->{ size }, 'raw', $volume->{ used }, undef ) : $volume->{ size };
 }
 
+# nvme list-subsys -o json is either a list of hosts or one object, both with Subsystems[].Paths[].
+sub nvme_subsystem_paths {
+  my ( $data ) = @_;
+
+  my @subs;
+  if ( ref( $data ) eq 'ARRAY' ) {
+    foreach my $host ( @$data ) {
+      next unless ref( $host ) eq 'HASH' && ref( $host->{ Subsystems } ) eq 'ARRAY';
+      push @subs, @{ $host->{ Subsystems } };
+    }
+  } elsif ( ref( $data ) eq 'HASH' && ref( $data->{ Subsystems } ) eq 'ARRAY' ) {
+    @subs = @{ $data->{ Subsystems } };
+  }
+
+  my @paths;
+  foreach my $sub ( @subs ) {
+    next unless ref( $sub ) eq 'HASH';
+    my $paths = $sub->{ Paths };
+    next unless ref( $paths ) eq 'ARRAY';
+    foreach my $path ( @$paths ) {
+      next unless ref( $path ) eq 'HASH';
+      push @paths,
+        {
+          nqn       => $sub->{ NQN }   // '',
+          name      => $path->{ Name } // '',
+          state     => lc( $path->{ State }     // '' ),
+          transport => lc( $path->{ Transport } // '' ),
+        };
+    }
+  }
+  return @paths;
+}
+
+# Live TCP controllers of the array subsystems. $nqns (when set) is the exact list from the REST API;
+# otherwise every FlashArray subsystem on the node counts. FC and RoCE controllers are ignored.
+# Returns (\@live_names, \@nqns_without_a_live_controller).
+sub nvme_live_controllers {
+  my ( $data, $nqns ) = @_;
+
+  my %want     = map { $_ => 1 } @{ $nqns // [] };
+  my $use_list = keys %want;
+  my ( @live, %live_nqn, %seen );
+  foreach my $path ( nvme_subsystem_paths( $data ) ) {
+    my $nqn   = $path->{ nqn };
+    my $match = $use_list ? $want{ $nqn } : index( $nqn, $nvme_nqn_prefix ) == 0;
+    next unless $match;
+    next unless ( $path->{ state } // '' ) eq 'live';
+    my $transport = $path->{ transport } // '';
+    next if $transport ne '' && $transport ne 'tcp';
+    my $name = $path->{ name } // '';
+    next unless $name =~ /^(nvme\d+)$/;
+    $name = $1;
+    next if $seen{ $name }++;
+    $live_nqn{ $nqn } = 1;
+    push @live, $name;
+  }
+  my @missing = $use_list ? grep { !$live_nqn{ $_ } } @$nqns : ();
+  return ( \@live, \@missing );
+}
+
+sub nvme_no_controller_message {
+  my ( @nqns ) = @_;
+
+  my $target = @nqns ? 'subsystem ' . join( ', ', @nqns ) : "a FlashArray subsystem ($nvme_nqn_prefix*)";
+  return "No live NVMe/TCP controller for $target. Add an nvmeof storage with content none for the array; the plugin does not open the connection.";
+}
+
+# The subsystem NQN of every array, from GET arrays. An array that does not return one drops the whole list,
+# and the caller matches the FlashArray NQN prefix instead of skipping that array.
+sub purestorage_subsystem_nqns {
+  my ( $scfg, $storeid ) = @_;
+
+  my @urls = grep { /\S/ } split( /,/, $scfg->{ address } // '' );
+  my @nqns;
+  foreach my $i ( 0 .. $#urls ) {
+    my $response = purestorage_api_call( $scfg, { name => 'get array', type => 'arrays', method => 'GET' }, 0, $storeid, $i );
+    my $nqn      = '';
+    $nqn = $response->{ items }[0]{ nqn } // '' if ref( $response ) eq 'HASH';
+    $nqn =~ s/^\s+|\s+$//g;
+    return () if $nqn eq '';
+    push @nqns, $nqn;
+  }
+  return @nqns;
+}
+
+sub nvme_list_subsys {
+  my $json = '';
+  exec_command(
+    [ nvme_command_path(), 'list-subsys', '-o', 'json' ],
+    1,
+    outfunc => sub {
+      my ( $line ) = @_;
+      $json .= $line;
+      $json .= "\n" if $line !~ /\n\z/;
+    },
+    errfunc => sub { }
+  );
+  my $data = eval { decode_json( $json ) };
+  $fatal->( "nvme list-subsys returned no JSON" . ( $@ ? ": $@" : '' ), undef ) if !defined( $data ) || $@;
+  return $data;
+}
+
+# Rescan the live controllers of the array. A namespace added to a subsystem that is already connected does not
+# always appear on its own. The plugin does not run nvme connect: the node is connected by an nvmeof storage.
+sub nvme_ns_rescan {
+  my ( $scfg, $storeid ) = @_;
+
+  my @nqns = purestorage_subsystem_nqns( $scfg, $storeid );
+  my ( $live, $missing ) = nvme_live_controllers( nvme_list_subsys(), @nqns ? \@nqns : undef );
+  $fatal->( nvme_no_controller_message( @nqns ), $scfg ) unless @$live;
+  $logger->( P_WARN, "No live NVMe/TCP controller for subsystem $_", $scfg ) for @$missing;
+
+  my $bin = nvme_command_path();
+  foreach my $ctrl ( @$live ) {
+    $logger->( P_DEBUG, "Rescanning NVMe controller $ctrl", $scfg );
+    exec_command( [ $bin, 'ns-rescan', "/dev/$ctrl" ], 0 );
+  }
+  return @$live;
+}
+
+sub wait_for_nvme_volume {
+  my ( $path, $nguid, $volname ) = @_;
+
+  my $confirmed = sub { return nvme_path_confirmed( $path, $nguid ) };
+  return if wait_for( $confirmed, "volume \"$volname\" to map", $NVME_MAP_TIMEOUT, undef, 1 );
+  if ( is_block_device( $path ) ) {
+    $fatal->( "Device $path is not the namespace of volume \"$volname\" (NGUID $nguid).", undef );
+  }
+  $fatal->( "Timeout while waiting for volume \"$volname\" to map", undef );
+}
+
+# Disconnects the volume on the array and waits for the kernel to drop the namespace. nvme disconnect is not
+# used: it would drop every volume on the subsystem. There is no multipath map to remove.
+sub purestorage_unmap_nvme {
+  my ( $class, $storeid, $scfg, $volname, $after_offline ) = @_;
+  $logger->( P_DEBUG, "purestorage_unmap_nvme", $scfg );
+
+  my ( $path, $nguid ) = $class->purestorage_get_wwn( $scfg, $volname, $storeid );
+  my $present = is_block_device( $path );
+
+  if ( $present ) {
+    $logger->( P_VERB, "Flushing filesystem and device buffers for $path", $scfg );
+    exec_command( ['sync'] );
+    exec_command( [ 'blockdev', '--flushbufs', $path ], 0 );
+    eval { exec_command( [ 'udevadm', 'settle', '--timeout=10' ] ) };
+    exec_command( ['sync'] );
+  }
+
+  my $after_ok    = !$after_offline || eval { $after_offline->(); 1 };
+  my $after_error = $@;
+
+  if ( $after_ok && $present ) {
+    my $gone = wait_for( sub { return !is_block_device( $path ) }, "namespace of volume \"$volname\" to disappear", $PATH_REMOVAL_TIMEOUT, undef, 1 );
+    die "namespace of volume \"$volname\" is still present after the removal: $path\n" unless $gone;
+  }
+
+  die $after_error unless $after_ok;
+  $logger->( P_DEBUG, "Namespace \"$nguid\" is removed.", $scfg ) if $present;
+  return $present ? 1 : 0;
+}
+
 # The LUN of a volume that is mapped: of the disk its by-id link leads to, or of the first path of its multipath map.
 sub volume_lun {
   my ( $path ) = @_;
@@ -2935,30 +3220,31 @@ sub wait_for_volume_path {
 sub map_volume {
   my ( $class, $storeid, $scfg, $volname, $snapname, $hints ) = @_;
   $logger->( P_DEBUG, "map_volume", $scfg );
-  my ( $path, $wwid ) = $class->purestorage_get_wwn( $scfg, $volname, $storeid );
 
-  $logger->( P_DEBUG, "Mapping volume \"$volname\" with WWN: " . uc( $wwid ) . ".", $scfg );
+  my $protocol = check_protocol( $scfg );
+  my ( $path, $id ) = $class->purestorage_get_wwn( $scfg, $volname, $storeid );
 
-  my $protocol = $scfg->{ protocol } // $default_protocol;
-  if ( $protocol eq 'iscsi' || $protocol eq 'fc' ) {
-    scsi_scan_new( $protocol, $scfg );
-  } elsif ( $protocol eq 'nvme' ) {
-    $fatal->( "Protocol: \"$protocol\" isn't implemented yet", $scfg );
-  } else {
-    $fatal->( "Protocol: \"$protocol\" isn't a valid protocol", $scfg );
+  if ( $protocol eq 'nvme-tcp' ) {
+    $logger->( P_DEBUG, "Mapping volume \"$volname\" with NGUID $id.", $scfg );
+    nvme_ns_rescan( $scfg, $storeid );
+    wait_for_nvme_volume( $path, $id, $volname );
+    return $path;
   }
 
-  wait_for_volume_path( $wwid, $path, $volname );
+  $logger->( P_DEBUG, "Mapping volume \"$volname\" with WWN: " . uc( $id ) . ".", $scfg );
+  scsi_scan_new( $protocol, $scfg );
+
+  wait_for_volume_path( $id, $path, $volname );
 
   # we might end up with operational disk but without multipathing, e.g.
   # if unmapping was interrupted ('remove map' was already done, but slaves were not removed)
-  if ( !multipath_check( $wwid ) ) {
-    $logger->( P_DEBUG, "Adding multipath map for device \"$wwid\"", $scfg );
-    exec_command( [ 'multipathd', 'add', 'map', $wwid ] );
+  if ( !multipath_check( $id ) ) {
+    $logger->( P_DEBUG, "Adding multipath map for device \"$id\"", $scfg );
+    exec_command( [ 'multipathd', 'add', 'map', $id ] );
 
     # Wait for multipath to be fully established
     my $multipath_ready = sub {
-      return multipath_check( $wwid );
+      return multipath_check( $id );
     };
     wait_for( $multipath_ready, "multipath map for volume \"$volname\" to be ready", 30 );
   }
@@ -2990,6 +3276,8 @@ sub path_is_still_of {
 sub purestorage_unmap_volume {
   my ( $class, $storeid, $scfg, $volname, $after_offline ) = @_;
   $logger->( P_DEBUG, "purestorage_unmap_volume", $scfg );
+
+  return $class->purestorage_unmap_nvme( $storeid, $scfg, $volname, $after_offline ) if storage_protocol( $scfg ) eq 'nvme-tcp';
 
   my ( $path, $wwid ) = $class->purestorage_get_wwn( $scfg, $volname, $storeid );
   my $linked = $path ne '' && -b $path;

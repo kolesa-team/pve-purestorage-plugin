@@ -44,6 +44,13 @@ Facts about `PureStoragePlugin.pm` that are not obvious from the code. Read the 
 - PVE 8.4 reports `APIVER` 11, PVE 9.2 reports 16 (`APIAGE` 7). PVE accepts a plugin whose `api()` lies between `APIVER - APIAGE` and `APIVER` and warns when it differs from `APIVER`. `api()` returns the host version inside the tested range and the tested version (`$tested_apiver`) above it.
 - PVE 8 and PVE 9 differ in more than the API: Debian bookworm and trixie ship different versions of the Perl packages the suite uses, and a guest machine type of a newer node does not run on an older one.
 
+## NVMe/TCP
+
+- The connection belongs to a Proxmox `nvmeof` storage (`content none`), one per array. `map_volume` does not run `nvme connect`. With no live TCP controller on the array subsystem it fails and names the subsystem. A second array of an Active Cluster that has no controller is a warning while the other still has one.
+- The by-id link is `nvme-` plus the sysfs `wwid` attribute (`eui.` and 32 hex digits). The `nguid` attribute is that value with dashes (`%pU`). The plugin compares them with the dashes removed, so a link that points at a different namespace is not returned.
+- `GET arrays` field `nqn` is the subsystem NQN. If any configured array omits it, the plugin rescans every live controller whose NQN starts with `nqn.2010-06.com.purestorage:flasharray.` instead of guessing which arrays were missing.
+- Unmap does not delete the namespace device. After the array withdraws it the kernel removes it; a namespace that stays is an error. Resize uses `nvme ns-rescan`, not `multipathd resize map`.
+
 ## Not provided
 
 - `snapshot-as-volume-chain` (qcow2 chains of PVE 9) is not used: the array makes native snapshots and the plugin works with `raw` only.
