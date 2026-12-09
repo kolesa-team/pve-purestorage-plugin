@@ -847,12 +847,22 @@ sub check_protocol {
 
   my $api = storage_api_version();
   $fatal->( 'Protocol "nvme-tcp" needs Proxmox VE 9.3 (storage API 17) or newer.', $scfg ) if $api < 17;
+  return $protocol;
+}
+
+# The binary and the multipath parameter are checked at map and resize, not when the storage is added: nvme_core
+# is often not loaded yet, and the node that adds the storage may not be one that maps disks.
+sub assert_nvme_host {
+  my ( $scfg ) = @_;
 
   nvme_command_path();
   my $multipath = file_read_firstline( $NVME_MULTIPATH );
-  $fatal->( 'Native NVMe multipath is required for protocol nvme-tcp (nvme_core.multipath=Y).', $scfg )
-    unless defined( $multipath ) && $multipath =~ /^Y\b/;
-  return $protocol;
+
+  # The file is missing until nvme_core is loaded. A missing module has no controllers, and that error is the
+  # useful one. A loaded module that is not multipath would publish one namespace per path.
+  return if !defined( $multipath );
+  $fatal->( 'Native NVMe multipath is required for protocol nvme-tcp (nvme_core.multipath=Y).', $scfg ) unless $multipath =~ /^Y\b/;
+  return;
 }
 
 # True when $path is the namespace with this NGUID. udev names the link from the sysfs wwid (eui plus 32 hex
@@ -863,7 +873,7 @@ sub nvme_path_confirmed {
   return 0 unless is_block_device( $path );
   my $device = abs_path( $path ) // return 0;
   my $name   = basename( $device );
-  return 0 unless $name =~ /^(nvme\d+n\d+)$/;
+  return 0 unless $name =~ /^(nvme\d+(?:c\d+)?n\d+)$/;
   my $have = file_read_firstline( "$SYSFS_BLOCK/$1/nguid" );
   return normalize_nguid( $have ) eq normalize_nguid( $nguid );
 }
@@ -1988,6 +1998,9 @@ sub purestorage_resize_volume {
   my ( $class, $scfg, $storeid, $volname, $size ) = @_;
   $logger->( P_DEBUG, "purestorage_resize_volume", $scfg );
 
+  # Before the array is grown. An older node must refuse nvme-tcp here, the same way map does.
+  check_protocol( $scfg ) if storage_protocol( $scfg ) eq 'nvme-tcp';
+
   my $action = {
     name   => 'resize volume',
     type   => 'volumes',
@@ -2006,6 +2019,7 @@ sub purestorage_resize_volume {
   return $size unless is_block_device( $path );
 
   if ( storage_protocol( $scfg ) eq 'nvme-tcp' ) {
+    $fatal->( "Device $path is not the namespace of volume \"$volname\" (NGUID $wwid).", $scfg ) unless nvme_path_confirmed( $path, $wwid );
     nvme_ns_rescan( $scfg, $storeid );
     my $device = abs_path( $path ) // $path;
     $logger->( P_DEBUG, "Expected size = $size", $scfg );
@@ -3070,11 +3084,11 @@ sub nvme_subsystem_paths {
 sub nvme_live_controllers {
   my ( $data, $nqns ) = @_;
 
-  my %want     = map { $_ => 1 } @{ $nqns // [] };
+  my %want     = map { lc( $_ ) => 1 } @{ $nqns // [] };
   my $use_list = keys %want;
   my ( @live, %live_nqn, %seen );
   foreach my $path ( nvme_subsystem_paths( $data ) ) {
-    my $nqn   = $path->{ nqn };
+    my $nqn   = lc( $path->{ nqn } // '' );
     my $match = $use_list ? $want{ $nqn } : index( $nqn, $nvme_nqn_prefix ) == 0;
     next unless $match;
     next unless ( $path->{ state } // '' ) eq 'live';
@@ -3087,7 +3101,7 @@ sub nvme_live_controllers {
     $live_nqn{ $nqn } = 1;
     push @live, $name;
   }
-  my @missing = $use_list ? grep { !$live_nqn{ $_ } } @$nqns : ();
+  my @missing = $use_list ? grep { !$live_nqn{ lc( $_ ) } } @$nqns : ();
   return ( \@live, \@missing );
 }
 
@@ -3106,8 +3120,16 @@ sub purestorage_subsystem_nqns {
   my @urls = grep { /\S/ } split( /,/, $scfg->{ address } // '' );
   my @nqns;
   foreach my $i ( 0 .. $#urls ) {
-    my $response = purestorage_api_call( $scfg, { name => 'get array', type => 'arrays', method => 'GET' }, 0, $storeid, $i );
-    my $nqn      = '';
+    my $response = eval { purestorage_api_call( $scfg, { name => 'get array', type => 'arrays', method => 'GET' }, 0, $storeid, $i ) };
+    if ( $@ ) {
+
+      # One array of an Active Cluster can be unreachable. The prefix match still finds the controllers that are up.
+      my $err = $@;
+      $err =~ s/\s+\z//;
+      $logger->( P_WARN, "Cannot read the subsystem NQN, matching FlashArray subsystems on the node: $err", $scfg );
+      return ();
+    }
+    my $nqn = '';
     $nqn = $response->{ items }[0]{ nqn } // '' if ref( $response ) eq 'HASH';
     $nqn =~ s/^\s+|\s+$//g;
     return () if $nqn eq '';
@@ -3138,6 +3160,7 @@ sub nvme_list_subsys {
 sub nvme_ns_rescan {
   my ( $scfg, $storeid ) = @_;
 
+  assert_nvme_host( $scfg );
   my @nqns = purestorage_subsystem_nqns( $scfg, $storeid );
   my ( $live, $missing ) = nvme_live_controllers( nvme_list_subsys(), @nqns ? \@nqns : undef );
   $fatal->( nvme_no_controller_message( @nqns ), $scfg ) unless @$live;
@@ -3156,10 +3179,13 @@ sub wait_for_nvme_volume {
 
   my $confirmed = sub { return nvme_path_confirmed( $path, $nguid ) };
   return if wait_for( $confirmed, "volume \"$volname\" to map", $NVME_MAP_TIMEOUT, undef, 1 );
+
+  # The namespace can appear between the last poll and this check.
+  return if $confirmed->();
   if ( is_block_device( $path ) ) {
     $fatal->( "Device $path is not the namespace of volume \"$volname\" (NGUID $nguid).", undef );
   }
-  $fatal->( "Timeout while waiting for volume \"$volname\" to map", undef );
+  $fatal->( "Timeout while waiting for volume \"$volname\" to map. The host on the array needs the NQN from /etc/nvme/hostnqn.", undef );
 }
 
 # Disconnects the volume on the array and waits for the kernel to drop the namespace. nvme disconnect is not
@@ -3169,7 +3195,9 @@ sub purestorage_unmap_nvme {
   $logger->( P_DEBUG, "purestorage_unmap_nvme", $scfg );
 
   my ( $path, $nguid ) = $class->purestorage_get_wwn( $scfg, $volname, $storeid );
-  my $present = is_block_device( $path );
+
+  # A by-id link that is not this NGUID belongs to another namespace. Flushing it would flush that disk.
+  my $present = nvme_path_confirmed( $path, $nguid );
 
   if ( $present ) {
     $logger->( P_VERB, "Flushing filesystem and device buffers for $path", $scfg );

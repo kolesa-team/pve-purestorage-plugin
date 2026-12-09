@@ -19,6 +19,8 @@ my $live        = $plugin->can( 'nvme_live_controllers' )      // BAIL_OUT( "$pl
 my $no_ctrl     = $plugin->can( 'nvme_no_controller_message' ) // BAIL_OUT( "$plugin has no nvme_no_controller_message" );
 my $subsys_nqns = $plugin->can( 'purestorage_subsystem_nqns' ) // BAIL_OUT( "$plugin has no purestorage_subsystem_nqns" );
 my $check       = $plugin->can( 'check_protocol' )             // BAIL_OUT( "$plugin has no check_protocol" );
+my $host_ok     = $plugin->can( 'assert_nvme_host' )           // BAIL_OUT( "$plugin has no assert_nvme_host" );
+my $wait_nvme   = $plugin->can( 'wait_for_nvme_volume' )       // BAIL_OUT( "$plugin has no wait_for_nvme_volume" );
 
 # 00, the first 14 hex digits of the serial, the OUI 24a937, and the last 10. The kernel prints the same
 # value with dashes in sysfs; the by-id name does not.
@@ -101,6 +103,9 @@ is_deeply( $missing, [],                  'a prefix match has no required subsys
 is_deeply( $ctrls,   ['nvme0'],                                       'an exact NQN list does not rescan another FlashArray on the node' );
 is_deeply( $missing, ['nqn.2010-06.com.purestorage:flasharray.down'], 'a requested subsystem with no live controller is reported' );
 
+( $ctrls, $missing ) = $live->( $wrapped, [ uc( $nqn_a ) ] );
+is_deeply( $ctrls, ['nvme0'], 'an NQN matches without regard to case' );
+
 ( $ctrls, $missing ) = $live->( { Subsystems => [ subsys( $nqn_a, nvme_path( 'nvme0', 'connecting' ) ) ] }, [$nqn_a] );
 is_deeply( $ctrls,   [],       'no live controller means nothing to rescan' );
 is_deeply( $missing, [$nqn_a], 'the subsystem with only a connecting controller is missing' );
@@ -125,6 +130,10 @@ my @indexes;
   @indexes   = ();
   @responses = ( { items => [ { nqn => $nqn_a } ] }, { items => [ {} ] } );
   is_deeply( [ $subsys_nqns->( { address => 'https://a,https://b' }, 'pure' ) ], [], 'an array with no NQN falls back to the prefix for every array' );
+
+  @indexes = ();
+  local *PVE::Storage::Custom::PureStoragePlugin::purestorage_api_call = sub { die "array unreachable\n" };
+  is_deeply( [ $subsys_nqns->( { address => 'https://a,https://b' }, 'pure' ) ], [], 'a failed NQN read falls back to the prefix instead of failing the map' );
 }
 
 my $cli = "$root/nvme";
@@ -153,23 +162,29 @@ close $mp_fh;
 }
 {
   no warnings 'redefine';
-  local *PVE::Storage::APIVER                                    = sub { 17 };
+  local *PVE::Storage::APIVER = sub { 17 };
+  is( $check->( { protocol => 'nvme-tcp' } ), 'nvme-tcp', 'adding nvme-tcp on API 17 does not require nvme-cli or a loaded nvme_core' );
+
   local $PVE::Storage::Custom::PureStoragePlugin::NVME_CLI       = "$root/missing-nvme";
   local $PVE::Storage::Custom::PureStoragePlugin::NVME_MULTIPATH = $mp;
-  eval { $check->( { protocol => 'nvme-tcp' } ) };
-  like( $@, qr/nvme-cli/, 'nvme-tcp without nvme-cli fails before the first rescan' );
+  eval { $host_ok->() };
+  like( $@, qr/nvme-cli/, 'the first rescan without nvme-cli fails' );
 
-  local $PVE::Storage::Custom::PureStoragePlugin::NVME_CLI = $cli;
+  local $PVE::Storage::Custom::PureStoragePlugin::NVME_CLI       = $cli;
+  local $PVE::Storage::Custom::PureStoragePlugin::NVME_MULTIPATH = "$root/no-such-multipath";
+  ok( eval { $host_ok->(); 1 }, 'nvme_core not loaded yet is not a multipath error' ) or diag( $@ );
+
+  local $PVE::Storage::Custom::PureStoragePlugin::NVME_MULTIPATH = $mp;
   open( my $off, '>', $mp ) or die $!;
   print { $off } "N\n";
   close $off;
-  eval { $check->( { protocol => 'nvme-tcp' } ) };
-  like( $@, qr/multipath=Y/, 'nvme-tcp without native NVMe multipath is refused' );
+  eval { $host_ok->() };
+  like( $@, qr/multipath=Y/, 'nvme_core loaded without native multipath is refused' );
 
   open( my $on, '>', $mp ) or die $!;
   print { $on } "Y\n";
   close $on;
-  is( $check->( { protocol => 'nvme-tcp' } ), 'nvme-tcp', 'nvme-tcp is accepted on API 17 with nvme-cli and native multipath' );
+  ok( eval { $host_ok->(); 1 }, 'nvme-cli and native multipath pass the host check' ) or diag( $@ );
 }
 
 my @cmds;
@@ -207,6 +222,12 @@ my $scfg = { protocol => 'nvme-tcp', address => 'https://a' };
   is( scalar @cmds, 0, 'nothing is rescanned when there is no controller' );
 }
 
+{
+  local $PVE::Storage::Custom::PureStoragePlugin::NVME_MAP_TIMEOUT = 0.2;
+  eval { $wait_nvme->( "$root/missing-namespace", $nguid, 'vm-100-disk-0' ) };
+  like( $@, qr{/etc/nvme/hostnqn}, 'a namespace that never appears names the host NQN prerequisite' );
+}
+
 # Unmap disconnects on the array and does not touch multipath. A namespace that is present is flushed first.
 my @events;
 my $present;
@@ -230,6 +251,21 @@ my $present;
     [ 'sync', "blockdev --flushbufs $link", 'udevadm settle --timeout=10', 'sync', 'array disconnect' ],
     'the namespace is flushed, then the array disconnects it, and the kernel is left to drop it'
   );
+
+  # The by-id name can exist and still be a different namespace. That disk must not be flushed.
+  local *PVE::Storage::Custom::PureStoragePlugin::nvme_path_confirmed = sub { return 0 };
+  local *PVE::Storage::Custom::PureStoragePlugin::exec_command        = sub { die "flushed another disk\n" };
+  @events = ();
+  ok( eval { $plugin->deactivate_volume( 'pure', $scfg, 'vm-100-disk-0' ); 1 }, 'a link that is not this NGUID is not flushed' ) or diag( $@ );
+  is_deeply( \@events, ['array disconnect'], 'the volume is still disconnected on the array' );
+}
+
+{
+  no warnings 'redefine';
+  local *PVE::Storage::APIVER = sub { 11 };
+  local *PVE::Storage::Custom::PureStoragePlugin::purestorage_api_call = sub { die "array was resized\n" };
+  eval { $plugin->purestorage_resize_volume( $scfg, 'pure', 'vm-100-disk-0', 4096 ) };
+  like( $@, qr/storage API 17/, 'resize of nvme-tcp on an older storage API is refused before the array is changed' );
 }
 
 {
@@ -237,8 +273,15 @@ my $present;
   local *PVE::Storage::Custom::PureStoragePlugin::purestorage_api_call = sub {
     return { items => [ { serial => $serial } ] };
   };
-  local *PVE::Storage::Custom::PureStoragePlugin::is_block_device      = sub { return 1 };
-  local *PVE::Storage::Custom::PureStoragePlugin::nvme_ns_rescan       = sub { push @events, 'ns-rescan'; return };
+  local *PVE::Storage::Custom::PureStoragePlugin::is_block_device   = sub { return 1 };
+  local *PVE::Storage::Custom::PureStoragePlugin::nvme_path_confirmed = sub { return 0 };
+  local *PVE::Storage::Custom::PureStoragePlugin::nvme_ns_rescan    = sub { push @events, 'ns-rescan'; return };
+  @events = ();
+  eval { $plugin->purestorage_resize_volume( $scfg, 'pure', 'vm-100-disk-0', 4096 ) };
+  like( $@, qr/not the namespace/, 'resize refuses a by-id device whose NGUID does not match' );
+  is_deeply( \@events, [], 'the wrong namespace is not rescanned' );
+
+  local *PVE::Storage::Custom::PureStoragePlugin::nvme_path_confirmed = sub { return 1 };
   local *PVE::Storage::Custom::PureStoragePlugin::get_device_size      = sub { return 8192 };
   local *PVE::Storage::Custom::PureStoragePlugin::multipath_resize_map = sub { die "multipath resize\n" };
   @events = ();

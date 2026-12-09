@@ -48,7 +48,7 @@ Facts about `PureStoragePlugin.pm` that are not obvious from the code. Read the 
 
 - The connection belongs to a Proxmox `nvmeof` storage (`content none`), one per array. `map_volume` does not run `nvme connect`. With no live TCP controller on the array subsystem it fails and names the subsystem. A second array of an Active Cluster that has no controller is a warning while the other still has one.
 - The by-id link is `nvme-` plus the sysfs `wwid` attribute (`eui.` and 32 hex digits). The `nguid` attribute is that value with dashes (`%pU`). The plugin compares them with the dashes removed, so a link that points at a different namespace is not returned.
-- `GET arrays` field `nqn` is the subsystem NQN. If any configured array omits it, the plugin rescans every live controller whose NQN starts with `nqn.2010-06.com.purestorage:flasharray.` instead of guessing which arrays were missing.
+- `GET arrays` field `nqn` is the subsystem NQN, compared without regard to case. If any configured array omits it, or the read fails, the plugin rescans every live controller whose NQN starts with `nqn.2010-06.com.purestorage:flasharray.` instead of guessing which arrays were missing. The current FlashArray REST schema does not document `nqn` on the array object, so the prefix is the path that runs until an array returns the field.
 - Unmap does not delete the namespace device. After the array withdraws it the kernel removes it; a namespace that stays is an error. Resize uses `nvme ns-rescan`, not `multipathd resize map`.
 
 ## Not provided
