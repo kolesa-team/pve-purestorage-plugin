@@ -80,6 +80,34 @@ sudo iscsiadm -m node --op update -n node.startup -v automatic
 > [!CAUTION]
 > As long as there are no hostX entries in /sys/class/iscsi_host/ the plugin is not ready to be used.
 
+### NVMe/TCP
+
+NVMe/TCP needs Proxmox VE 9.3 or newer (storage API 17). On an older node the plugin refuses `protocol nvme-tcp` and leaves iSCSI and Fibre Channel as they are.
+
+The plugin does not open the NVMe/TCP session. Proxmox VE already connects the node, the same way an administrator opens iSCSI sessions before this plugin maps a volume. `map_volume` connects the volume on the array, runs `nvme ns-rescan` on the live controllers, and waits for `/dev/disk/by-id/nvme-eui.<nguid>`. If the node has no live controller it fails and says so. It does not run `nvme connect`.
+
+1. On the array, the host `<nodename>` (or `<nodename>-<hgsuffix>`) already exists, and its NQN is the contents of `/etc/nvme/hostnqn` on the node.
+2. Native NVMe multipath is on: `nvme_core.multipath=Y`. That is the multipath layer for this protocol. `multipathd` stays on iSCSI and Fibre Channel.
+3. Add one `nvmeof` storage per array, with `content none`. A FlashArray has one subsystem, so every `purestorage` storage on that array (one per pod, for example) shares the connection. `nvmeof` needs pve-manager 9.2.38 or later. `subsysnqn` is the array NQN (`nqn.2010-06.com.purestorage:flasharray.<array-id>`, fixed after creation) and `portals` are the NVMe/TCP data addresses. The port defaults to 4420. This storage only holds the connection.
+4. Install `nvme-cli` on every node that uses the protocol. The package recommends it and does not depend on it, because an iSCSI or Fibre Channel node never calls it.
+5. Add the `purestorage` storage with `--protocol nvme-tcp`. The protocol cannot be changed afterwards. A disk moves onto NVMe/TCP by a storage migration onto a new storage id.
+
+```bash
+pvesm add nvmeof pure-nvme \
+   --content none \
+   --subsysnqn nqn.2010-06.com.purestorage:flasharray.<array-id> \
+   --portals <data-ip>
+pvesm add purestorage pure-nvme-tcp \
+   --address https://<management-address> \
+   --token <api-token> \
+   --protocol nvme-tcp \
+   --content images
+```
+
+Deactivating the `nvmeof` storage does not disconnect the controllers. They are removed under Node → SAN → NVMe over Fabrics → Disconnect.
+
+Active Cluster is one `nvmeof` storage per array. The `purestorage` address lists both arrays, and the plugin connects the volume on both. A subsystem with no live controller is logged; mapping continues while another array of the storage still has one.
+
 ## Installation
 
 > [!IMPORTANT]

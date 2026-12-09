@@ -21,6 +21,7 @@ Depends: ${perl:Depends}, ${misc:Depends},
  libwww-perl,
  libhttp-message-perl,
  liburi-perl
+Recommends: nvme-cli
 Description: Pure Storage integration library for Proxmox VE
  This package provides a Perl library to integrate Pure FlashArray Storage systems
  with the Proxmox VE storage management infrastructure.

@@ -2,11 +2,11 @@
 
 [![Checks](https://github.com/kolesa-team/pve-purestorage-plugin/actions/workflows/checks.yml/badge.svg)](https://github.com/kolesa-team/pve-purestorage-plugin/actions/workflows/checks.yml)
 
-This plugin enables the integration of Pure Storage arrays with Proxmox Virtual Environment (VE) using multipath iSCSI or Fibre Channel (FC). It allows you to use Pure Storage as a backend for your virtual machine disks, and optionally for LXC container root volumes when configured, providing high performance and reliability.
+This plugin enables the integration of Pure Storage arrays with Proxmox Virtual Environment (VE) using multipath iSCSI, Fibre Channel (FC), or NVMe/TCP. It allows you to use Pure Storage as a backend for your virtual machine disks, and optionally for LXC container root volumes when configured, providing high performance and reliability.
 
 ## Features
 
-- Multipath iSCSI or Fibre Channel access to the Pure array
+- Multipath iSCSI, Fibre Channel, or NVMe/TCP access to the Pure array. NVMe/TCP needs Proxmox VE 9.3; the node is connected by an `nvmeof` storage, and the plugin connects the volume: [installation](docs/install.md#nvmetcp)
 - Storage based snapshots: created by the array (deduped and instant) and shown in Proxmox like any native snapshot
 - Instant storage migration: the volumes are mapped on the target node automatically
 - Protection-group snapshot sync for QEMU VMs (opt-in): [configuration](docs/configuration.md#protection-group-snapshot-sync)

@@ -42,7 +42,7 @@ purestorage: <storage_id>
 | vnprefix | (`optional`) The prefix to prepend to name of virtual disks. |
 | hgsuffix | (`optional`) A suffix that is appended to the hostname when the plugin interacts with the Pure Storage array. This can help differentiate hosts if necessary. |
 | content | Specifies the types of content that can be stored. Use `images` for QEMU VM disks. Add `rootdir` (e.g. `images,rootdir`) to allow LXC root volumes on the same pool; see [Linux containers (LXC)](#linux-containers-lxc). |
-| protocol | (`optional`, default is `iscsi`) Specifies the storage protocol (`iscsi`, `fc`). |
+| protocol | (`optional`, default is `iscsi`) Storage protocol: `iscsi`, `fc`, or `nvme-tcp`. Fixed after the storage is added. `nvme-tcp` needs Proxmox VE 9.3 and an `nvmeof` storage that holds the connection; see [NVMe/TCP](install.md#nvmetcp). |
 | check_ssl | (`optional`, default is `no`) Verify the server's TLS certificate. Set to `yes` to enable SSL certificate verification. |
 | token_ttl | (`optional`, default is `3600`) Session token time-to-live in seconds. The plugin caches the API session tokens in `/etc/pve/priv/purestorage/` and refreshes them at 80% of the TTL; see [architecture](architecture.md#authentication-and-token-cache). |
 | debug | (`optional`, default is `0`) Debug level 0 to 3 (off, basic, verbose, trace); `PURESTORAGE_DEBUG` is the fallback when it is not set. See [troubleshooting](troubleshooting.md#debug-logging). |
