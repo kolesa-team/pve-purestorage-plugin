@@ -55,6 +55,8 @@ blacklist_exceptions {
 
 `skip_kpartx yes` stops kpartx from creating partition maps (`<wwid>-part1` and so on) on top of the multipath map of a volume. The host never needs them: the guest reads its own partition table. A partition map holds the multipath map exclusively, and with `cache=writeback` on the disk the guest then loses writes, see [I/O errors in a guest on discard or zeroes](troubleshooting.md#known-issues). The packaged rule `59-pure-storage-kpartx.rules` sets the same flag through udev, so the plugin does not depend on this line; keep it so that the setting holds without the rule too. `multipathd reconfigure` applies the new setting to the existing maps without recreating them, and removes none of the partition maps that already exist.
 
+The installer writes this configuration to `/etc/multipath/conf.d/pure-storage.conf` and does not replace `/etc/multipath.conf`. `multipathd` merges the two files. If the node already multipaths another array, the installer can write only the FlashArray device section.
+
 ### udev Rules
 
 The package installs two udev rules files into `/usr/lib/udev/rules.d/`; a source install copies them (see below).
@@ -85,7 +87,28 @@ sudo iscsiadm -m node --op update -n node.startup -v automatic
 > [!IMPORTANT]
 > If you are using a cluster setup, install the plugin on all nodes in the cluster. The storage configuration is synchronized via corosync, but the plugin code must be present on each node.
 
-### Debian package (recommended)
+### Installer (recommended)
+
+On each node, as root:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/kolesa-team/pve-purestorage-plugin/main/install.sh)
+```
+
+From a checkout of this repository: `sudo ./install.sh`.
+
+The menu installs or upgrades the plugin from the latest GitHub release, from a release you pick, or from a checkout. The same menu writes the multipath settings and runs the first-time setup: iSCSI discovery (or a Fibre Channel / NVMe/TCP check) and, once per cluster, the storage entry. A Proxmox web shell can disconnect when the package restarts `pvedaemon`; SSH does not.
+
+The same steps without questions:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/kolesa-team/pve-purestorage-plugin/main/install.sh) \
+  --non-interactive --latest --multipath
+```
+
+`--release 1.2.3` selects one release. `--source` installs the checkout the script is in, or clones the main branch when it is not in one. Add `--iscsi 10.0.0.1,10.0.0.2` to log in to the array. Adding the storage needs `--storage-id`, `--address`, and `--token-file` (the token is not passed on the command line). `install.sh --help` lists every option. The log is `/var/log/purestorage-installer.log`.
+
+### Debian package
 
 The package installs the dependencies and makes upgrades a single command. Replace `<PACKAGE_VERSION>` with the desired version (for example `0.0.1`); the [releases page](https://github.com/kolesa-team/pve-purestorage-plugin/releases) lists them.
 
